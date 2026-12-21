@@ -21,6 +21,7 @@ from pGermlinePoly.io import (
     create_germline_anno,
     create_anno,
     create_read_matrix,
+    indexed_record_count,
     parse_annotation,
     is_af_annotation,
     annotation_transform_name,
@@ -305,7 +306,9 @@ def main(
     logging.info(f"Finished VCF checks on {vcf}!")
     logging.info(f"Extracting read data from {vcf} for inference...")
     clonal_vcf = VCF(vcf, samples=config["clones"], threads=nthreads)
-    clone_reads = create_read_matrix(clonal_vcf)
+    clone_reads = create_read_matrix(
+        clonal_vcf, n_records=indexed_record_count(vcf, clonal_vcf)
+    )
     logging.info(
         f"Extracted read data from {vcf} across {len(config['clones'])} clones!"
     )
@@ -389,7 +392,9 @@ def main(
         )
 
     logging.info("Imputing missing annotations...")
-    p_germline.impute_anno(col_fill_values=af_col_fill_values if af_col_fill_values else None)
+    p_germline.impute_anno(
+        col_fill_values=af_col_fill_values if af_col_fill_values else None
+    )
     logging.info("Finished imputing missing annotations!")
     if anno_std:
         logging.info("Standardizing annotation columns (post-imputation)...")
@@ -419,9 +424,7 @@ def main(
                 )
             else:
                 p_germline.het_conc = c_hat
-                logging.info(
-                    "Calibrated het_conc = %.4f (mode=%s)", c_hat, het_mode
-                )
+                logging.info("Calibrated het_conc = %.4f (mode=%s)", c_hat, het_mode)
         logging.info("Starting EM-algorithm...")
         _, lambdas_hat, betas_hat, kappa_hat = p_germline.em_algo(
             algo=algo, delta_logll=delta, max_iter=max_iter

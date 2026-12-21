@@ -12,16 +12,45 @@ from poly_utils import (
     log_posterior_germline,
     observed_loglik_site,
     e_step_all,
+    e_step_stats,
+    build_pair_index,
+    max_threads,
     kappa_score,
-    het_conc_Q,
+    kappa_score_pairs,
     het_conc_score,
     sum_log_betabinom,
 )
 from scipy.optimize import minimize, minimize_scalar, brentq
-from scipy.special import expit, gammaln
+from scipy.special import expit, gammaln, log_expit
 from scipy.stats import beta, binom, chi2, norm, poisson, uniform
 
 logger = logging.getLogger(__name__)
+
+
+class EStepStats:
+    r"""Sufficient statistics of an E-step without clone-level annotations.
+
+    Stands in for the (M, J) clone responsibility matrix ``gammas`` in the
+    M-steps, which only ever need these sums of it:
+
+    Attributes
+    ----------
+    G : numpy.ndarray
+        Per-site totals :math:`G_k = \sum_j \gamma_{kj}`, shape (M,).
+    W : numpy.ndarray
+        Per-read-pair weights :math:`W_s = \sum (1-\eta_k)(1-\gamma_{kj})`
+        over cells whose (alt, ref) counts equal pair s, shape (P,).
+    pair_alt, pair_ref : numpy.ndarray
+        int64 alt and ref counts of each pair, shape (P,).
+    """
+
+    __slots__ = ("G", "W", "pair_alt", "pair_ref")
+
+    def __init__(self, G, W, pair_alt, pair_ref):
+        self.G = G
+        self.W = W
+        self.pair_alt = pair_alt
+        self.pair_ref = pair_ref
 
 
 class ReadCountUtils:
@@ -33,7 +62,7 @@ class ReadCountUtils:
 
     @staticmethod
     def validate_X(X):
-        """Validate shape and return a contiguous int64 copy.
+        """Validate shape and return a contiguous integer read-count array.
 
         Parameters
         ----------
@@ -44,7 +73,10 @@ class ReadCountUtils:
         Returns
         -------
         numpy.ndarray
-            Contiguous int64 array of the same shape.
+            Contiguous array of the same shape. int32 and int64 input keep
+            their dtype (no copy if already contiguous, so callers that share
+            X keep sharing it); any other dtype is converted to int64. The
+            CLI passes int32, which halves the largest array in memory.
 
         Raises
         ------
@@ -56,6 +88,8 @@ class ReadCountUtils:
                 "X must be a 3-D array with shape[-1] == 2 "
                 f"(ref, alt per clone), got shape {X.shape}"
             )
+        if X.dtype in (np.int32, np.int64):
+            return np.ascontiguousarray(X)
         return np.ascontiguousarray(X, dtype=np.int64)
 
     @property
@@ -162,9 +196,7 @@ class ProbGermline(ReadCountUtils):
         self.mu = float(mu)
         self.het_conc = float(het_conc)
         if het_mode not in ("site", "clone"):
-            raise ValueError(
-                f"het_mode must be 'site' or 'clone', got {het_mode!r}"
-            )
+            raise ValueError(f"het_mode must be 'site' or 'clone', got {het_mode!r}")
         self.het_mode = het_mode
         self._het_mode_code = 0 if het_mode == "site" else 1
         self.vaf = None
@@ -777,6 +809,63 @@ class ProbGermline(ReadCountUtils):
         )
         return eta, gammas
 
+    def _e_step_stats(self, lambdas, kappa, pair_index, work=None):
+        """Run the E-step without storing clone responsibilities.
+
+        Only valid without clone-level annotations (``B == 0``). Computes the
+        same responsibilities as :meth:`_e_step` but returns them reduced to
+        the sufficient statistics the M-steps use (see :class:`EStepStats`),
+        so no (M, J) float array is allocated.
+
+        Parameters
+        ----------
+        lambdas : numpy.ndarray
+            Site-level annotation weights, shape (L,).
+        kappa : float
+            Beta-Binomial concentration parameter.
+        pair_index : tuple
+            Output of :func:`poly_utils.build_pair_index` for ``self.X``.
+        work : dict, optional
+            Buffers reused across EM iterations (filled on first use).
+
+        Returns
+        -------
+        eta : numpy.ndarray
+            Site-level posterior probabilities P(z_k = het | data), shape (M,).
+        stats : EStepStats
+            Sufficient statistics replacing ``gammas``.
+        """
+        if self.B != 0:
+            raise ValueError(
+                "_e_step_stats requires no clone-level annotations (B == 0)"
+            )
+        dense, keys, pair_alt, pair_ref = pair_index
+        work = {} if work is None else work
+        if not work:
+            T = max(1, int(max_threads()))
+            work["W_thread"] = np.zeros((T, keys.shape[0]), dtype=np.float64)
+            work["scratch"] = np.empty((T, 2 * self.J), dtype=np.float64)
+        W_thread = work["W_thread"]
+        W_thread.fill(0.0)
+        logit_pi = self._compute_logit_pi(lambdas, None)
+        eta = np.empty(self.M, dtype=np.float64)
+        G = np.empty(self.M, dtype=np.float64)
+        e_step_stats(
+            self.X,
+            logit_pi,
+            self.mu,
+            kappa,
+            eta,
+            G,
+            dense,
+            keys,
+            W_thread,
+            work["scratch"],
+            self.het_conc,
+            self._het_mode_code,
+        )
+        return eta, EStepStats(G, W_thread.sum(axis=0), pair_alt, pair_ref)
+
     def m_step_lambda_beta(self, eta, gammas, lambdas0, betas0, algo="L-BFGS-B"):
         r"""Run the M-step to update annotation weights via weighted logistic regression.
 
@@ -807,8 +896,10 @@ class ProbGermline(ReadCountUtils):
         ----------
         eta : numpy.ndarray
             Site-level responsibilities from the E-step, shape (M,).
-        gammas : numpy.ndarray
-            Clone-level responsibilities from the E-step, shape (M, J).
+        gammas : numpy.ndarray or EStepStats
+            Clone-level responsibilities from the E-step, shape (M, J), or
+            their sufficient statistics from :meth:`_e_step_stats` (only
+            without clone-level annotations).
         lambdas0 : numpy.ndarray
             Initial site-level annotation weights, shape (L,).
         betas0 : numpy.ndarray
@@ -829,51 +920,69 @@ class ProbGermline(ReadCountUtils):
         Theta = self.Theta  # (M, L)
         Phi = self.Phi  # (M, J, B) or None
         Phi_bar = self.Phi_bar  # (M, B) or None
+        J = self.J
         # Carrier terms live on the non-germline branch only.
-        w_site = (1.0 - eta)[:, None]  # (M, 1)
+        w_site = 1.0 - eta  # (M,)
+        # Memory: L-BFGS-B itself only keeps O(L + B) state; the (M, J)
+        # cost is entirely in this objective, which runs ~40 times per
+        # M-step. Both paths use log sigma(x) - log sigma(-x) = x, so
+        #   g log sigma(x) + (1 - g) log sigma(-x) = g x + log sigma(-x).
+        if B == 0:
+            # logit_phi[k, j] = logit_pi[k] for every clone, so the clone
+            # term depends on gammas only through G_k = sum_j gamma_kj:
+            #   sum_j [...] = G_k x_k + J log sigma(-x_k).
+            # O(M) per evaluation; gammas is read once, here.
+            G = gammas.G if isinstance(gammas, EStepStats) else gammas.sum(axis=1)
+            wG = w_site * G  # (M,)
+            # Combined site + clone weights on x_k and log sigma(-x_k).
+            a_lin = eta + wG  # coefficient of x_k
+            a_log = 1.0 + J * w_site  # coefficient of log sigma(-x_k)
 
-        def neg_Q_and_grad(params):
-            lam = params[:L]
-            bet = params[L:]
+            def neg_Q_and_grad(params):
+                x = Theta @ params  # logit_pi, (M,)
+                val = -(np.dot(a_lin, x) + np.dot(a_log, log_expit(-x))) / M
+                # d/dx [a_lin x + a_log log sigma(-x)] = a_lin - a_log sigma(x)
+                resid = a_lin - a_log * expit(x)
+                grad_lam = -(Theta.T @ resid) / M
+                return val, grad_lam
 
-            logit_pi = Theta @ lam
-            if B > 0:
-                logit_pi = logit_pi + Phi_bar @ bet
+        else:
+            if isinstance(gammas, EStepStats):
+                raise ValueError(
+                    "clone-level annotations need the full (M, J) gammas, "
+                    "not EStepStats"
+                )
 
-            site_part = logit_pi[:, None]  # (M, 1)
-            if B > 0:
-                clone_part = np.einsum("mjb,b->mj", Phi, bet)  # (M, J)
-                logit_phi = site_part + clone_part
-            else:
-                logit_phi = np.broadcast_to(site_part, (self.M, self.J))
+            # Clone-level annotations: logit_phi is genuinely (M, J). Keep
+            # two (M, J) work buffers alive (logit_phi and one scratch)
+            # instead of the 5-6 temporaries of the naive expression.
+            def neg_Q_and_grad(params):
+                lam = params[:L]
+                bet = params[L:]
 
-            log_pi   = -np.log1p(np.exp(-logit_pi))
-            log1m_pi = -np.log1p(np.exp(logit_pi))
-            log_phi   = -np.log1p(np.exp(-logit_phi))
-            log1m_phi = -np.log1p(np.exp(logit_phi))
+                logit_pi = Theta @ lam + Phi_bar @ bet  # (M,)
+                logit_phi = np.einsum("mjb,b->mj", Phi, bet)  # (M, J), new
+                logit_phi += logit_pi[:, None]
 
-            site_term = np.dot(eta, log_pi) + np.dot(1.0 - eta, log1m_pi)
-            clone_term = (
-                w_site * (gammas * log_phi + (1.0 - gammas) * log1m_phi)
-            ).sum()
-            val = -(site_term + clone_term) / M
+                site_term = np.dot(eta, logit_pi) + log_expit(-logit_pi).sum()
+                scratch = np.negative(logit_phi)  # (M, J)
+                log_expit(scratch, out=scratch)
+                per_site = np.einsum("mj,mj->m", gammas, logit_phi)
+                per_site += scratch.sum(axis=1)
+                clone_term = np.dot(w_site, per_site)
+                val = -(site_term + clone_term) / M
 
-            # Analytical gradient (avoids numerical differentiation at large M)
-            sig_pi  = expit(logit_pi)   # (M,)
-            sig_phi = expit(logit_phi)  # (M, J)
-            resid_pi = eta - sig_pi                       # (M,)
-            resid_phi = w_site * (gammas - sig_phi)       # (M, J)
+                # Analytical gradient (avoids numerical differentiation at large M)
+                resid_pi = eta - expit(logit_pi)  # (M,)
+                resid_phi = expit(logit_phi, out=scratch)
+                np.subtract(gammas, resid_phi, out=resid_phi)
+                resid_phi *= w_site[:, None]  # w (gamma - sigma(phi)), (M, J)
 
-            grad_lam = -Theta.T @ (resid_pi + resid_phi.sum(axis=1)) / M
-            if B > 0:
-                grad_bet = -(
-                    Phi_bar.T @ resid_pi
-                    + np.einsum("mj,mjb->b", resid_phi, Phi)
-                ) / M
-            else:
-                grad_bet = np.empty(0)
-
-            return val, np.concatenate([grad_lam, grad_bet])
+                grad_lam = -Theta.T @ (resid_pi + resid_phi.sum(axis=1)) / M
+                grad_bet = (
+                    -(Phi_bar.T @ resid_pi + np.einsum("mj,mjb->b", resid_phi, Phi)) / M
+                )
+                return val, np.concatenate([grad_lam, grad_bet])
 
         bounds = [(-20.0, 20.0)] * (L + B)
         opt = minimize(
@@ -1002,9 +1111,7 @@ class ProbGermline(ReadCountUtils):
             eta, _ = self._e_step(lam, bet, self.kappa if kappa is None else kappa)
             sel = eta > eta_thresh
         else:
-            raise ValueError(
-                f"method must be 'window' or 'twopass', got {method!r}"
-            )
+            raise ValueError(f"method must be 'window' or 'twopass', got {method!r}")
         if mask is not None:
             sel = sel & np.asarray(mask, dtype=bool)
         return sel
@@ -1181,8 +1288,11 @@ class ProbGermline(ReadCountUtils):
 
         Parameters
         ----------
-        gammas : numpy.ndarray
-            Clone-level responsibilities from the E-step, shape (M, J).
+        gammas : numpy.ndarray or EStepStats
+            Clone-level responsibilities from the E-step, shape (M, J), or
+            their sufficient statistics from :meth:`_e_step_stats`, whose
+            pair weights already include the (1 - eta_k) factor (``eta`` is
+            then ignored).
         eta : numpy.ndarray or None, optional
             Site-level responsibilities from the E-step, shape (M,). The
             Beta-Binomial error term only appears on the non-germline branch,
@@ -1200,7 +1310,13 @@ class ProbGermline(ReadCountUtils):
         """
         kappa_cur = float(self.kappa if kappa is None else kappa)
         eta_w = None if eta is None else np.ascontiguousarray(eta, dtype=np.float64)
-        score_fn = lambda k: kappa_score(self.X, gammas, self.mu, k, eta_w)
+        if isinstance(gammas, EStepStats):
+            st = gammas
+            score_fn = lambda k: kappa_score_pairs(
+                st.pair_alt, st.pair_ref, st.W, self.mu, k
+            )
+        else:
+            score_fn = lambda k: kappa_score(self.X, gammas, self.mu, k, eta_w)
         lo, hi = 1e-2, 1e6
         try:
             score_lo, score_hi = score_fn(lo), score_fn(hi)
@@ -1215,6 +1331,13 @@ class ProbGermline(ReadCountUtils):
             kappa_hat = brentq(score_fn, lo, hi, xtol=1e-6, rtol=1e-6)
         except ValueError:
             kappa_hat = kappa_cur
+        finally:
+            # brentq keeps score_fn in a reference cycle that only the cyclic
+            # GC frees, and score_fn's closure holds the (M, J) gammas. Without
+            # this, every EM iteration's gammas outlived its iteration (memory
+            # grew by one (M, J) array per iteration until a full collection).
+            # Rebinding the captured names empties the closure cells.
+            gammas = st = eta_w = None  # noqa: F841
         return float(kappa_hat)
 
     def em_algo(
@@ -1286,6 +1409,9 @@ class ProbGermline(ReadCountUtils):
         loglls = [self.complete_logll(lambdas=lambdas, betas=betas, kappa=kappa)]
         cur_delta = 1e9
         iteration = 0
+        use_stats = self.B == 0
+        pair_index = build_pair_index(self.X) if use_stats else None
+        work = {}
         logger.info("EM iter %d  loglik=%.6f", iteration, loglls[-1])
 
         while cur_delta >= delta_logll:
@@ -1297,8 +1423,12 @@ class ProbGermline(ReadCountUtils):
                 break
             iteration += 1
 
-            # E-step
-            eta, gammas = self._e_step(lambdas, betas, kappa)
+            # E-step. Without clone-level annotations the M-steps only need
+            # sums of gammas, so the (M, J) matrix is never stored.
+            if use_stats:
+                eta, gammas = self._e_step_stats(lambdas, kappa, pair_index, work)
+            else:
+                eta, gammas = self._e_step(lambdas, betas, kappa)
 
             # M-step: logistic weights
             lambdas, betas = self.m_step_lambda_beta(

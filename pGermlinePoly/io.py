@@ -1,5 +1,7 @@
 """Module to help with IO routines and validation."""
 
+import os
+
 import numpy as np
 import yaml
 from cerberus import Validator
@@ -257,43 +259,115 @@ def create_anno(vcf, annotations=[]):
     return arr
 
 
-def create_read_matrix(vcf):
+def indexed_record_count(vcf_path, vcf):
+    """Return the record count stored in a VCF's index, or ``None``.
+
+    Only consults the index when a ``.tbi`` or ``.csi`` file sits next to
+    ``vcf_path``, so unindexed input does not make htslib print an error.
+
+    Parameters
+    ----------
+    vcf_path : str or os.PathLike
+        Path the VCF was opened from.
+    vcf : cyvcf2.VCF
+        The opened VCF.
+
+    Returns
+    -------
+    int or None
+        Number of records according to the index, or ``None`` when there is
+        no index or it holds no record statistics.
+    """
+    path = os.fspath(vcf_path)
+    if not any(os.path.exists(path + ext) for ext in (".tbi", ".csi")):
+        return None
+    try:
+        n = int(vcf.num_records)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return n if n > 0 else None
+
+
+def create_read_matrix(vcf, n_records=None, chunk_size=65536):
     """Build a read-count matrix from the AD FORMAT field of a clonal VCF.
 
     Iterates over all variants. For biallelic SNPs the allele depth (AD)
-    matrix is stacked; non-SNP or multiallelic records are represented as
-    rows of zeros.
+    matrix is copied into the output; non-SNP or multiallelic records are
+    represented as rows of zeros.
+
+    Records are written straight into a preallocated array rather than
+    collected in a list and stacked. With ``n_records`` (e.g. from
+    :func:`indexed_record_count`) the output is allocated once and is the
+    only (M, J, 2) array alive. Without it, records are buffered in blocks of
+    ``chunk_size`` and copied into the output at the end, freeing each block
+    as it is copied.
+
+    Counts are int32, the type cyvcf2 returns for AD, so values (including
+    cyvcf2's missing-value sentinel) are unchanged; int32 holds half the
+    memory of int64 and every likelihood kernel accepts it.
 
     Parameters
     ----------
     vcf : cyvcf2.VCF
         Opened VCF object containing an "AD" FORMAT field with at least two
         samples (clones).
+    n_records : int, optional
+        Expected number of records. Only a sizing hint: a wrong value gives
+        the same result, just with more copying.
+    chunk_size : int, optional
+        Number of records per buffer block when ``n_records`` is not given
+        or is exceeded. Default is 65536.
 
     Returns
     -------
     numpy.ndarray
-        Integer read-count array of shape (M, J, 2), where M is the number
-        of variants, J is the number of samples, and the last dimension
-        holds [ref_reads, alt_reads] per sample.
+        int32 read-count array of shape (M, J, 2), where M is the
+        number of variants, J is the number of samples, and the last
+        dimension holds [ref_reads, alt_reads] per sample.
 
     Raises
     ------
     AssertionError
         If the VCF does not contain the "AD" FORMAT field or has fewer than
         two samples.
+    ValueError
+        If a biallelic SNP has an AD field that is not of shape (J, 2).
     """
     assert vcf.contains("AD")
-    assert len(vcf.samples) > 1
-    X = []
-    for v in tqdm(vcf):
+    J = len(vcf.samples)
+    assert J > 1
+    if n_records is not None and n_records > 0:
+        cur = np.zeros((n_records, J, 2), dtype=np.int32)
+    else:
+        cur = np.zeros((chunk_size, J, 2), dtype=np.int32)
+    blocks = []
+    n_cur = 0
+    for v in tqdm(vcf, total=n_records):
+        if n_cur == cur.shape[0]:
+            blocks.append(cur)
+            cur = np.zeros((chunk_size, J, 2), dtype=np.int32)
+            n_cur = 0
         if v.is_snp and (len(v.ALT) == 1):
             x = v.format("AD")
-            assert x.ndim == 2
-            A = x
-            X.append(A)
-        else:
-            # NOTE: this could be replaced with nans as well...
-            X.append(np.zeros(shape=(len(vcf.samples), 2)))
-    X = np.stack(X).astype(dtype="int")
+            if x.shape != (J, 2):
+                raise ValueError(
+                    f"AD at {v.CHROM}:{v.POS} has shape {x.shape}, expected {(J, 2)}"
+                )
+            cur[n_cur] = x
+        # NOTE: other records stay as zero rows; this could be NaN as well ...
+        n_cur += 1
+    if not blocks:
+        # Leading-axis slice of a C-contiguous array is itself contiguous.
+        return cur[:n_cur]
+    blocks.append(cur[:n_cur])
+    del cur
+    M = sum(b.shape[0] for b in blocks)
+    X = np.empty((M, J, 2), dtype=np.int32)
+    i = 0
+    blocks.reverse()
+    while blocks:
+        b = blocks.pop()
+        X[i : i + b.shape[0]] = b
+        i += b.shape[0]
+        del b
     return X

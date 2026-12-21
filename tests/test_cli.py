@@ -934,8 +934,15 @@ def test_cli_het_conc_defaults_to_point_mass(sim_vcf_paths, tmp_path):
     """Without --het-conc the het component stays pinned at p = 0.5."""
     out_fp = tmp_path / "out.vcf"
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         "--em", "-o", out_fp]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "-o",
+            out_fp,
+        ]
     )
     assert result.exit_code == 0, result.output
     content = out_fp.read_text()
@@ -947,8 +954,17 @@ def test_cli_het_conc_explicit_value_is_recorded(sim_vcf_paths, tmp_path):
     """An explicit --het-conc is applied and written to the header."""
     out_fp = tmp_path / "out.vcf"
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         "--em", "--het-conc", "25", "-o", out_fp]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "--het-conc",
+            "25",
+            "-o",
+            out_fp,
+        ]
     )
     assert result.exit_code == 0, result.output
     assert "##het_conc=25.0" in out_fp.read_text()
@@ -975,8 +991,17 @@ def test_cli_het_conc_auto_runs_and_records_result(sim_vcf_paths, tmp_path):
     """
     out_fp = tmp_path / "out.vcf"
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         "--em", "--het-conc", "auto", "-o", out_fp]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "--het-conc",
+            "auto",
+            "-o",
+            out_fp,
+        ]
     )
     assert result.exit_code == 0, result.output
     match = re.search(r"##het_conc=(\S+)", out_fp.read_text())
@@ -988,9 +1013,19 @@ def test_cli_het_conc_auto_runs_and_records_result(sim_vcf_paths, tmp_path):
 def test_cli_het_conc_auto_rejects_site_mode(sim_vcf_paths, tmp_path):
     """Calibrating a site-level concentration would be circular, so it errors."""
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         "--em", "--het-conc", "auto", "--het-mode", "site",
-         "-o", tmp_path / "out.vcf"]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "--het-conc",
+            "auto",
+            "--het-mode",
+            "site",
+            "-o",
+            tmp_path / "out.vcf",
+        ]
     )
     assert result.exit_code != 0
     assert "circular" in result.output
@@ -1000,8 +1035,17 @@ def test_cli_het_conc_auto_rejects_site_mode(sim_vcf_paths, tmp_path):
 def test_cli_het_conc_rejects_invalid_values(sim_vcf_paths, tmp_path, bad):
     """Non-numeric and non-positive concentrations are rejected."""
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         "--em", "--het-conc", bad, "-o", tmp_path / "out.vcf"]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "--het-conc",
+            bad,
+            "-o",
+            tmp_path / "out.vcf",
+        ]
     )
     assert result.exit_code != 0
     assert "--het-conc" in result.output
@@ -1011,8 +1055,19 @@ def test_cli_het_mode_site_accepted_with_explicit_conc(sim_vcf_paths, tmp_path):
     """Site mode runs when the concentration is supplied explicitly."""
     out_fp = tmp_path / "out.vcf"
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         "--em", "--het-conc", "400", "--het-mode", "site", "-o", out_fp]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "--het-conc",
+            "400",
+            "--het-mode",
+            "site",
+            "-o",
+            out_fp,
+        ]
     )
     assert result.exit_code == 0, result.output
     content = out_fp.read_text()
@@ -1030,8 +1085,15 @@ def test_cli_writes_version_header(sim_vcf_paths, tmp_path):
 
     out_fp = tmp_path / "out.vcf"
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         "--em", "-o", out_fp]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "-o",
+            out_fp,
+        ]
     )
     assert result.exit_code == 0, result.output
     assert f"##pGermlinePoly_version={__version__}" in out_fp.read_text()
@@ -1044,8 +1106,15 @@ def test_cli_version_header_present_for_every_mode(sim_vcf_paths, tmp_path, flag
     """The version header is written regardless of which analysis was run."""
     out_fp = tmp_path / "out.vcf"
     result = _run(
-        ["--vcf", sim_vcf_paths.vcf_fp, "--config", sim_vcf_paths.cfg_fp,
-         flag, "-o", out_fp]
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            flag,
+            "-o",
+            out_fp,
+        ]
     )
     assert result.exit_code == 0, result.output
     assert "##pGermlinePoly_version=" in out_fp.read_text()

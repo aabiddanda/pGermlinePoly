@@ -496,3 +496,61 @@ annotations:
 """)
     config = validate_config(cfg)
     assert config["annotations"][0]["is_af"] is True
+
+
+class _FakeRecord:
+    def __init__(self, ad, snp=True, n_alt=1):
+        self._ad = ad
+        self.is_snp = snp
+        self.ALT = ["A"] * n_alt
+        self.CHROM, self.POS = "chr1", 1
+
+    def format(self, field):
+        assert field == "AD"
+        return self._ad
+
+
+class _FakeVCF:
+    def __init__(self, records, J):
+        self._records = records
+        self.samples = [f"c{j}" for j in range(J)]
+
+    def contains(self, field):
+        return field == "AD"
+
+    def __iter__(self):
+        return iter(self._records)
+
+
+def _fake_vcf(M=11, J=3, seed=0):
+    rng = np.random.default_rng(seed)
+    ads = rng.integers(0, 50, size=(M, J, 2)).astype(np.int32)
+    recs = [_FakeRecord(ads[i]) for i in range(M)]
+    recs[4] = _FakeRecord(ads[4], snp=False)  # indel -> zero row
+    recs[7] = _FakeRecord(ads[7], n_alt=2)  # multiallelic -> zero row
+    want = ads.copy()
+    want[[4, 7]] = 0
+    return recs, J, want
+
+
+@pytest.mark.parametrize(
+    "n_records,chunk_size",
+    [(None, 65536), (None, 1), (None, 4), (11, 65536), (20, 4), (5, 4)],
+    ids=["no-hint", "chunk1", "chunk4", "exact-hint", "over-hint", "under-hint"],
+)
+def test_create_read_matrix_preallocation_paths(n_records, chunk_size):
+    """Every sizing path returns the same contiguous int32 matrix."""
+    recs, J, want = _fake_vcf()
+    X = create_read_matrix(
+        _FakeVCF(recs, J), n_records=n_records, chunk_size=chunk_size
+    )
+    assert X.dtype == np.int32
+    assert X.flags.c_contiguous
+    np.testing.assert_array_equal(X, want)
+
+
+def test_create_read_matrix_rejects_bad_ad_shape():
+    recs, J, _ = _fake_vcf()
+    recs[2] = _FakeRecord(np.zeros((J, 3), dtype=np.int32))
+    with pytest.raises(ValueError):
+        create_read_matrix(_FakeVCF(recs, J))
