@@ -6,7 +6,10 @@ import rich_click as click
 import numpy as np
 from tqdm import tqdm
 from cyvcf2 import VCF, Writer
+from threadpoolctl import threadpool_limits
 import sys
+
+from poly_utils import set_num_threads
 
 from pGermlinePoly import (
     ProbGermline,
@@ -21,10 +24,34 @@ from pGermlinePoly.io import (
     create_germline_anno,
     create_anno,
     create_read_matrix,
+    indexed_record_count,
     parse_annotation,
     is_af_annotation,
     annotation_transform_name,
 )
+
+
+def limit_threads(nthreads):
+    """Cap every thread pool of this process at ``nthreads`` for one command.
+
+    Sets the OpenMP thread count of the ``poly_utils`` kernels and limits
+    the BLAS pools NumPy and SciPy use. cyvcf2 receives ``nthreads``
+    separately when each VCF is opened. Both limits are restored when the
+    click command finishes, so in-process callers (e.g. tests using
+    ``CliRunner``) are left as they were.
+
+    Parameters
+    ----------
+    nthreads : int
+        Maximum number of threads, at least 1.
+    """
+    previous = set_num_threads(nthreads)
+    blas_limiter = threadpool_limits(limits=nthreads, user_api="blas")
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(lambda: set_num_threads(previous))
+        ctx.call_on_close(blas_limiter.restore_original_limits)
+    logging.info("Using at most %d thread(s).", nthreads)
 
 
 def setup_logging(logfile=None):
@@ -82,9 +109,12 @@ def setup_logging(logfile=None):
     "--nthreads",
     "-t",
     required=False,
-    type=int,
+    type=click.IntRange(min=1),
     default=1,
-    help="Number of threads.",
+    help=(
+        "Number of threads. Caps every thread pool the run uses: the OpenMP "
+        "likelihood kernels, NumPy/SciPy's BLAS, and htslib VCF decoding."
+    ),
 )
 @click.option(
     "--algo",
@@ -261,6 +291,7 @@ def main(
     Optional flags add ``lrtGermlinePoly``, ``lodMutect``, and ``rhobeta``.
     """
     setup_logging(logfile)
+    limit_threads(nthreads)
     if not any([em, lrt, mutect2, betabinomial, geno]):
         raise click.UsageError(
             "At least one of --em, --lrt, --mutect2, or --betabinomial must be specified."
@@ -305,7 +336,9 @@ def main(
     logging.info(f"Finished VCF checks on {vcf}!")
     logging.info(f"Extracting read data from {vcf} for inference...")
     clonal_vcf = VCF(vcf, samples=config["clones"], threads=nthreads)
-    clone_reads = create_read_matrix(clonal_vcf)
+    clone_reads = create_read_matrix(
+        clonal_vcf, n_records=indexed_record_count(vcf, clonal_vcf)
+    )
     logging.info(
         f"Extracted read data from {vcf} across {len(config['clones'])} clones!"
     )
@@ -389,7 +422,9 @@ def main(
         )
 
     logging.info("Imputing missing annotations...")
-    p_germline.impute_anno(col_fill_values=af_col_fill_values if af_col_fill_values else None)
+    p_germline.impute_anno(
+        col_fill_values=af_col_fill_values if af_col_fill_values else None
+    )
     logging.info("Finished imputing missing annotations!")
     if anno_std:
         logging.info("Standardizing annotation columns (post-imputation)...")
@@ -419,9 +454,7 @@ def main(
                 )
             else:
                 p_germline.het_conc = c_hat
-                logging.info(
-                    "Calibrated het_conc = %.4f (mode=%s)", c_hat, het_mode
-                )
+                logging.info("Calibrated het_conc = %.4f (mode=%s)", c_hat, het_mode)
         logging.info("Starting EM-algorithm...")
         _, lambdas_hat, betas_hat, kappa_hat = p_germline.em_algo(
             algo=algo, delta_logll=delta, max_iter=max_iter

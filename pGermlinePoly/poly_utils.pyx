@@ -5,7 +5,14 @@
 import numpy as np
 
 from libc.math cimport exp, expm1, log, log1p, log10, lgamma
-from cython.parallel cimport prange
+from cython.parallel cimport prange, threadid
+cimport openmp
+
+# Read counts may be stored as int32 (what the CLI produces, half the memory)
+# or int64 (numpy's default integer); every kernel that reads them accepts both.
+ctypedef fused count_t:
+    int
+    long
 
 cdef extern from "math.h":
     float INFINITY
@@ -141,7 +148,7 @@ cdef double logbinomial(long alt, long ref, double p) nogil:
     """
     return alt * log(p) + ref*log(1. - p)
 
-cpdef double logprob_het(long[:] ax, long[:] rx):
+cpdef double logprob_het(count_t[:] ax, count_t[:] rx):
     """Compute the log-likelihood of reads under a germline heterozygote model.
 
     Evaluates the binomial log-likelihood at p = 0.5 for each clone and sums
@@ -149,9 +156,9 @@ cpdef double logprob_het(long[:] ax, long[:] rx):
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
 
     Returns
@@ -178,7 +185,7 @@ cdef inline bint _het_point_mass(double c) noexcept nogil:
     return not (c > 0.0 and c < 1e12)
 
 
-cdef double _het_loglik(long[:] ax, long[:] rx,
+cdef double _het_loglik(count_t[:] ax, count_t[:] rx,
                         double het_conc, int het_mode) noexcept nogil:
     """Germline-het log-likelihood kernel (binomial coefficient omitted).
 
@@ -197,9 +204,9 @@ cdef double _het_loglik(long[:] ax, long[:] rx,
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     het_conc : double
         Concentration c of the Beta(c/2, c/2) VAF prior. Values that are
@@ -238,7 +245,7 @@ cdef double _het_loglik(long[:] ax, long[:] rx,
     return acc
 
 
-cpdef double logprob_het_bb(long[:] ax, long[:] rx,
+cpdef double logprob_het_bb(count_t[:] ax, count_t[:] rx,
                             double het_conc, int het_mode=0):
     """Compute the het log-likelihood with a Beta(c/2, c/2) VAF prior.
 
@@ -247,9 +254,9 @@ cpdef double logprob_het_bb(long[:] ax, long[:] rx,
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     het_conc : double
         Concentration c of the Beta(c/2, c/2) VAF prior.
@@ -264,7 +271,7 @@ cpdef double logprob_het_bb(long[:] ax, long[:] rx,
     return _het_loglik(ax, rx, het_conc, het_mode)
 
 
-cpdef double logprob_somatic(long[:] ax, long[:] rx, double alpha, double eps=1e-3):
+cpdef double logprob_somatic(count_t[:] ax, count_t[:] rx, double alpha, double eps=1e-3):
     """Compute the log-likelihood of reads under a somatic mutation model.
 
     Each clone is modelled as a two-component mixture: with probability
@@ -274,9 +281,9 @@ cpdef double logprob_somatic(long[:] ax, long[:] rx, double alpha, double eps=1e
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     alpha : double
         Mixture weight for the carrier component.
@@ -297,14 +304,14 @@ cpdef double logprob_somatic(long[:] ax, long[:] rx, double alpha, double eps=1e
             log(1 - alpha)+logbinomial(ax[i], rx[i], p=eps))
     return ll
 
-cpdef loglik_ratio(long[:] ax, long[:] rx, double alpha, double eps=1e-3):
+cpdef loglik_ratio(count_t[:] ax, count_t[:] rx, double alpha, double eps=1e-3):
     """Compute the log-likelihood ratio statistic 2*(LL_somatic - LL_het).
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     alpha : double
         Mixture weight for the somatic carrier component.
@@ -376,7 +383,7 @@ cpdef double var_loglik(int alt_reads, int ref_reads, double f, double eps=1e-3)
     alt_logll = alt_reads * log(f * (1 - eps) + (1 - f)*eps)
     return ref_logll + alt_logll
 
-cpdef double posterior_poly(long[:] ax, long[:] rx,
+cpdef double posterior_poly(count_t[:] ax, count_t[:] rx,
         double[:] lambdas, double[:] anno,
         double alpha, double eps=1e-3):
     """Compute the log posterior probability of germline polymorphism.
@@ -386,9 +393,9 @@ cpdef double posterior_poly(long[:] ax, long[:] rx,
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     lambdas : double[:]
         Logistic regression weight vector, shape (P,).
@@ -413,12 +420,12 @@ cpdef double posterior_poly(long[:] ax, long[:] rx,
     num = pi0_k + p_het
     return num - denom
 
-cpdef double complete_loglik(long[:, :, :] X, double[:, :] A, double[:] lambdas, double[:] alpha, double eps=1e-3):
+cpdef double complete_loglik(count_t[:, :, :] X, double[:, :] A, double[:] lambdas, double[:] alpha, double eps=1e-3):
     """Compute the complete-data log-likelihood summed over all M sites.
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2); X[m, j, 0] = ref reads,
         X[m, j, 1] = alt reads.
     A : double[:, :]
@@ -446,7 +453,7 @@ cpdef double complete_loglik(long[:, :, :] X, double[:, :] A, double[:] lambdas,
         logll += logaddexp(pi0 + p_het, log1p(-exp(pi0)) + p_somatic)
     return logll
 
-cpdef double incomplete_loglik(long[:, :, :] X, double[:, :] A, double[:] lambdas, double[:] gammas, double[:] alpha, double eps=1e-3):
+cpdef double incomplete_loglik(count_t[:, :, :] X, double[:, :] A, double[:] lambdas, double[:] gammas, double[:] alpha, double eps=1e-3):
     """Compute the expected complete-data log-likelihood (Q function) for the EM algorithm.
 
     Weights each site's contribution by the current E-step responsibilities
@@ -454,7 +461,7 @@ cpdef double incomplete_loglik(long[:, :, :] X, double[:, :] A, double[:] lambda
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2); X[k, j, 0] = ref reads,
         X[k, j, 1] = alt reads.
     A : double[:, :]
@@ -720,7 +727,7 @@ cdef double log_betabinom_prenorm(
 
 
 cpdef double sum_log_betabinom(
-        long[:] alt_reads, long[:] ref_reads,
+        count_t[:] alt_reads, count_t[:] ref_reads,
         double alpha, double beta):
     """Sum the log Beta-Binomial kernel over clones for a single site.
 
@@ -730,9 +737,9 @@ cpdef double sum_log_betabinom(
 
     Parameters
     ----------
-    alt_reads : long[:]
+    alt_reads : count_t[:]
         Alternative allele read counts per clone, shape (J,).
-    ref_reads : long[:]
+    ref_reads : count_t[:]
         Reference allele read counts per clone, shape (J,).
     alpha : double
         First Beta shape parameter (e.g. phat * (1 - rho) / rho).
@@ -788,7 +795,7 @@ cdef double logprob_somatic_clone(
 
 
 cpdef double logprob_somatic_bb(
-        long[:] ax, long[:] rx,
+        count_t[:] ax, count_t[:] rx,
         double[:] logit_phi,
         double mu=1e-3, double kappa=100.0):
     """Compute the full somatic log-likelihood summed across all clones.
@@ -798,9 +805,9 @@ cpdef double logprob_somatic_bb(
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     logit_phi : double[:]
         Logit-transformed clone carrier probabilities, shape (J,).
@@ -856,7 +863,7 @@ cpdef double log_gamma_jk(
     return log_phi + log_bin - log_denom
 
 
-cpdef double log_posterior_germline(long[:] ax, long[:] rx,
+cpdef double log_posterior_germline(count_t[:] ax, count_t[:] rx,
                                 double[:] logit_phi, double logit_pi,
                                 double mu, double kappa,
                                 double het_conc=0.0, int het_mode=0):
@@ -868,9 +875,9 @@ cpdef double log_posterior_germline(long[:] ax, long[:] rx,
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     logit_phi : double[:]
         Logit-transformed clone carrier probabilities, shape (J,).
@@ -899,7 +906,7 @@ cpdef double log_posterior_germline(long[:] ax, long[:] rx,
 
 
 cpdef double observed_loglik_site(
-        long[:] ax, long[:] rx,
+        count_t[:] ax, count_t[:] rx,
         double[:] logit_phi, double logit_pi,
         double mu, double kappa,
         double het_conc=0.0, int het_mode=0):
@@ -910,9 +917,9 @@ cpdef double observed_loglik_site(
 
     Parameters
     ----------
-    ax : long[:]
+    ax : count_t[:]
         Alternative read counts per clone, shape (J,).
-    rx : long[:]
+    rx : count_t[:]
         Reference read counts per clone, shape (J,).
     logit_phi : double[:]
         Logit-transformed clone carrier probabilities, shape (J,).
@@ -938,13 +945,13 @@ cpdef double observed_loglik_site(
     return logaddexp(log_pi + log_p_het, log1m_pi + log_p_som)
 
 
-cdef double _log_p_het_row(long[:, :, :] X, int k, int J,
+cdef double _log_p_het_row(count_t[:, :, :] X, int k, int J,
                            double het_conc, int het_mode) nogil:
     """Sum the heterozygote log-likelihood over all clones for site k.
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2).
     k : int
         Site index.
@@ -984,14 +991,14 @@ cdef double _log_p_het_row(long[:, :, :] X, int k, int J,
 
 
 cdef double _log_p_som_row(
-        long[:, :, :] X, double[:, :] logit_phi,
+        count_t[:, :, :] X, double[:, :] logit_phi,
         int k, int J,
         double alpha, double beta, double log_norm) nogil:
     """Sum the somatic log-likelihood over all clones for site k.
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2).
     logit_phi : double[:, :]
         Logit-transformed clone carrier probabilities, shape (M, J).
@@ -1025,7 +1032,7 @@ cdef double _log_p_som_row(
 
 
 cdef void _fill_gammas_row(
-        long[:, :, :] X, double[:, :] logit_phi,
+        count_t[:, :, :] X, double[:, :] logit_phi,
         double[:, :] gammas_out,
         int k, int J,
         double alpha, double beta, double log_norm) noexcept nogil:
@@ -1035,7 +1042,7 @@ cdef void _fill_gammas_row(
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2).
     logit_phi : double[:, :]
         Logit-transformed clone carrier probabilities, shape (M, J).
@@ -1068,7 +1075,7 @@ cdef void _fill_gammas_row(
 
 
 cpdef void e_step_all(
-        long[:, :, :] X,
+        count_t[:, :, :] X,
         double[:, :] logit_phi,
         double[:] logit_pi,
         double mu, double kappa,
@@ -1084,7 +1091,7 @@ cpdef void e_step_all(
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2); X[k, j, 0] = ref reads,
         X[k, j, 1] = alt reads.
     logit_phi : double[:, :]
@@ -1120,7 +1127,7 @@ cpdef void e_step_all(
 
 
 cpdef double kappa_Q(
-        long[:, :, :] X, double[:, :] gammas,
+        count_t[:, :, :] X, double[:, :] gammas,
         double mu, double kappa, double[:] eta=None):
     """Evaluate the kappa M-step objective Q(kappa).
 
@@ -1130,7 +1137,7 @@ cpdef double kappa_Q(
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2); X[k, j, 0] = ref reads,
         X[k, j, 1] = alt reads.
     gammas : double[:, :]
@@ -1171,7 +1178,7 @@ cpdef double kappa_Q(
 
 
 cpdef double kappa_score(
-        long[:, :, :] X, double[:, :] gammas,
+        count_t[:, :, :] X, double[:, :] gammas,
         double mu, double kappa, double[:] eta=None):
     """Compute the score dQ/dkappa for use in Brent's method.
 
@@ -1181,7 +1188,7 @@ cpdef double kappa_score(
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2); X[k, j, 0] = ref reads,
         X[k, j, 1] = alt reads.
     gammas : double[:, :]
@@ -1230,8 +1237,278 @@ cpdef double kappa_score(
     return score
 
 
+# ---------------------------------------------------------------------------
+# Sufficient-statistic E-step (no clone-level annotations)
+#
+# Without clone-level annotations the M-steps never need the full (M, J)
+# gamma matrix:
+#   * the lambda M-step only needs G_k = sum_j gamma_kj, and
+#   * the kappa M-step only needs, for each distinct (alt, ref) read pair,
+#     W[a, r] = sum over cells with that pair of (1 - eta_k)(1 - gamma_kj),
+#     because its summand depends on the cell only through (a, n).
+# Both are exact float64 sums, so nothing is approximated; the (M, J) array
+# is simply never stored.
+# ---------------------------------------------------------------------------
+
+cdef enum:
+    _PAIR_DENSE = 256  # (alt, ref) both in [0, 256) use a direct lookup table
+
+
+cdef inline unsigned long long _pair_key(long a, long r) noexcept nogil:
+    """Pack an (alt, ref) pair into one sortable 64-bit key (ref high, alt low)."""
+    return ((<unsigned long long>(<unsigned int>r)) << 32) | (<unsigned long long>(<unsigned int>a))
+
+
+cdef inline long _pair_slot(
+        long a, long r, int[:] dense, unsigned long long[:] keys) noexcept nogil:
+    """Return the slot of pair (a, r) in the pair table (binary search off the dense grid)."""
+    cdef unsigned long long key
+    cdef long lo, hi, mid
+    if 0 <= a < _PAIR_DENSE and 0 <= r < _PAIR_DENSE:
+        return dense[r * _PAIR_DENSE + a]
+    key = _pair_key(a, r)
+    lo = 0
+    hi = keys.shape[0] - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        if keys[mid] < key:
+            lo = mid + 1
+        elif keys[mid] > key:
+            hi = mid - 1
+        else:
+            return mid
+    return -1
+
+
+cpdef int max_threads():
+    """Number of OpenMP threads a ``prange`` without ``num_threads`` would use."""
+    return openmp.omp_get_max_threads()
+
+
+cpdef int set_num_threads(int n):
+    """Set the number of OpenMP threads every ``prange`` in this module uses.
+
+    Applies to parallel regions started from the calling thread, which is
+    where all of this module's kernels are called from. ``max_threads``
+    reports the new value, so buffers sized from it stay consistent.
+
+    Parameters
+    ----------
+    n : int
+        Number of threads, at least 1.
+
+    Returns
+    -------
+    int
+        The previous value, so callers can restore it.
+
+    Raises
+    ------
+    ValueError
+        If ``n`` is less than 1.
+    """
+    if n < 1:
+        raise ValueError(f"number of threads must be at least 1, got {n}")
+    cdef int previous = openmp.omp_get_max_threads()
+    openmp.omp_set_num_threads(n)
+    return previous
+
+
+def build_pair_index(count_t[:, :, :] X):
+    """Index the distinct (alt, ref) read pairs that occur in X.
+
+    Parameters
+    ----------
+    X : count_t[:, :, :]
+        Read count array of shape (M, J, 2); X[k, j, 0] = ref reads,
+        X[k, j, 1] = alt reads. int32 or int64.
+
+    Returns
+    -------
+    dense : numpy.ndarray
+        int32 lookup table of length 256 * 256: slot of pair (a, r) at
+        index ``r * 256 + a`` when both are in [0, 256), else -1.
+    keys : numpy.ndarray
+        Sorted uint64 keys of every distinct pair, shape (P,); the slot of a
+        pair is its position here.
+    pair_alt, pair_ref : numpy.ndarray
+        int64 alt and ref counts of each slot, shape (P,).
+    """
+    cdef Py_ssize_t k, j, M = X.shape[0], J = X.shape[1], n_sparse = 0, i = 0
+    cdef long a, r
+    seen_np = np.zeros(_PAIR_DENSE * _PAIR_DENSE, dtype=np.uint8)
+    cdef unsigned char[:] seen = seen_np
+    with nogil:
+        for k in range(M):
+            for j in range(J):
+                a = X[k, j, 1]
+                r = X[k, j, 0]
+                if 0 <= a < _PAIR_DENSE and 0 <= r < _PAIR_DENSE:
+                    seen[r * _PAIR_DENSE + a] = 1
+                else:
+                    n_sparse += 1
+    sparse_np = np.empty(n_sparse, dtype=np.uint64)
+    cdef unsigned long long[:] sparse = sparse_np
+    if n_sparse > 0:
+        with nogil:
+            for k in range(M):
+                for j in range(J):
+                    a = X[k, j, 1]
+                    r = X[k, j, 0]
+                    if not (0 <= a < _PAIR_DENSE and 0 <= r < _PAIR_DENSE):
+                        sparse[i] = _pair_key(a, r)
+                        i += 1
+    flat = np.flatnonzero(seen_np)
+    dense_keys = ((flat // _PAIR_DENSE).astype(np.uint64) << np.uint64(32)) | (
+        flat % _PAIR_DENSE
+    ).astype(np.uint64)
+    keys_np = np.unique(np.concatenate([dense_keys, sparse_np]))
+    dense_np = np.full(_PAIR_DENSE * _PAIR_DENSE, -1, dtype=np.int32)
+    dense_np[flat] = np.searchsorted(keys_np, dense_keys).astype(np.int32)
+    pair_alt = (keys_np & np.uint64(0xFFFFFFFF)).astype(np.uint32).view(np.int32).astype(np.int64)
+    pair_ref = (keys_np >> np.uint64(32)).astype(np.uint32).view(np.int32).astype(np.int64)
+    return dense_np, keys_np, pair_alt, pair_ref
+
+
+cdef void _e_step_stats_row(
+        count_t[:, :, :] X, double[:] logit_pi,
+        double[:] eta_out, double[:] G_out,
+        int[:] dense, unsigned long long[:] keys,
+        double[:, :] W_thread, double[:, :] scratch,
+        int k, int t, int J,
+        double alpha, double beta, double log_norm,
+        double het_conc, int het_mode) noexcept nogil:
+    """One site of :func:`e_step_stats`, run by thread t.
+
+    Same arithmetic as ``e_step_all`` with ``logit_phi[k, j] = logit_pi[k]``,
+    but each per-clone term is computed once (kept in ``scratch[t]``) and
+    the gammas are reduced to G_k and the pair weights instead of stored.
+    """
+    cdef int j
+    cdef long n_kj, slot
+    cdef double log_phi = log_logistic(logit_pi[k])
+    cdef double log1m_phi = log_logistic(-logit_pi[k])
+    cdef double lb, ls, acc = 0.0, gam, G = 0.0, w_k
+    cdef double log_p_het, log_eta_num, log_eta_denom
+    for j in range(J):
+        n_kj = X[k, j, 0] + X[k, j, 1]
+        lb = log_phi + logbinomial(X[k, j, 1], X[k, j, 0], 0.5)
+        ls = log1m_phi + log_betabinom_prenorm(X[k, j, 1], n_kj, alpha, beta, log_norm)
+        scratch[t, j] = lb
+        scratch[t, J + j] = ls
+        acc = acc + logaddexp(lb, ls)
+    log_p_het = _log_p_het_row(X, k, J, het_conc, het_mode)
+    log_eta_num = log_phi + log_p_het
+    log_eta_denom = logaddexp(log_eta_num, log1m_phi + acc)
+    eta_out[k] = exp(log_eta_num - log_eta_denom)
+    w_k = 1.0 - eta_out[k]
+    for j in range(J):
+        lb = scratch[t, j]
+        gam = exp(lb - logaddexp(lb, scratch[t, J + j]))
+        G = G + gam
+        slot = _pair_slot(X[k, j, 1], X[k, j, 0], dense, keys)
+        if slot >= 0:  # always true: every pair in X is indexed
+            W_thread[t, slot] += w_k * (1.0 - gam)
+    G_out[k] = G
+
+
+cpdef void e_step_stats(
+        count_t[:, :, :] X,
+        double[:] logit_pi,
+        double mu, double kappa,
+        double[:] eta_out,
+        double[:] G_out,
+        int[:] dense,
+        unsigned long long[:] keys,
+        double[:, :] W_thread,
+        double[:, :] scratch,
+        double het_conc=0.0, int het_mode=0):
+    """E-step without clone-level annotations, returning sufficient statistics.
+
+    Produces exactly the quantities the M-steps consume, without the (M, J)
+    gamma matrix:
+
+    * ``eta_out[k]`` = P(z_k = het | data), as in ``e_step_all``;
+    * ``G_out[k]`` = sum_j gamma_kj (lambda M-step);
+    * ``W_thread[t, s]`` += (1 - eta_k)(1 - gamma_kj) for every cell whose
+      (alt, ref) pair has slot s (kappa M-step). Each OpenMP thread t writes
+      its own row; sum over rows afterwards.
+
+    Parameters
+    ----------
+    X : count_t[:, :, :]
+        Read count array of shape (M, J, 2). int32 or int64.
+    logit_pi : double[:]
+        Logit site-level prior, shape (M,). Without clone-level annotations
+        this is also every clone's carrier logit.
+    mu, kappa : double
+        Beta-Binomial error mean and concentration.
+    eta_out, G_out : double[:]
+        Outputs, shape (M,). Overwritten.
+    dense, keys : from :func:`build_pair_index`.
+    W_thread : double[:, :]
+        Shape (T, P), zeroed by the caller; T is the number of threads used.
+    scratch : double[:, :]
+        Work space, shape (T, 2 J).
+    het_conc, het_mode
+        As in ``e_step_all``.
+    """
+    cdef int k, t, M = X.shape[0], J = X.shape[1]
+    cdef int T = W_thread.shape[0]
+    cdef double alpha = mu * kappa
+    cdef double beta = (1.0 - mu) * kappa
+    cdef double log_norm = lgamma(kappa) - lgamma(alpha) - lgamma(beta)
+    if scratch.shape[0] < T or scratch.shape[1] < 2 * J:
+        raise ValueError("scratch must have shape (T, 2 J)")
+    for k in prange(M, schedule="static", nogil=True, num_threads=T):
+        t = threadid()
+        _e_step_stats_row(X, logit_pi, eta_out, G_out, dense, keys,
+                          W_thread, scratch, k, t, J,
+                          alpha, beta, log_norm, het_conc, het_mode)
+
+
+cpdef double kappa_Q_pairs(
+        long[:] pair_alt, long[:] pair_ref, double[:] W,
+        double mu, double kappa):
+    """Evaluate Q(kappa) from pair weights; equals :func:`kappa_Q` exactly in exact arithmetic.
+
+    Q(kappa) = sum_s W[s] * log_betabinom(a_s, n_s, mu*kappa, (1-mu)*kappa).
+    """
+    cdef Py_ssize_t s, P = W.shape[0]
+    cdef double Q = 0.0
+    cdef double alpha = mu * kappa
+    cdef double beta = (1.0 - mu) * kappa
+    cdef double log_norm = lgamma(kappa) - lgamma(alpha) - lgamma(beta)
+    with nogil:
+        for s in range(P):
+            Q += W[s] * log_betabinom_prenorm(
+                pair_alt[s], pair_alt[s] + pair_ref[s], alpha, beta, log_norm)
+    return Q
+
+
+cpdef double kappa_score_pairs(
+        long[:] pair_alt, long[:] pair_ref, double[:] W,
+        double mu, double kappa):
+    """Evaluate dQ/dkappa from pair weights; same summand as :func:`kappa_score`."""
+    cdef Py_ssize_t s, P = W.shape[0]
+    cdef double score = 0.0, a, n
+    with nogil:
+        for s in range(P):
+            a = pair_alt[s]
+            n = pair_alt[s] + pair_ref[s]
+            score += W[s] * (
+                mu * digamma(a + mu * kappa)
+                + (1.0 - mu) * digamma(n - a + (1.0 - mu) * kappa)
+                - digamma(n + kappa)
+                - mu * digamma(mu * kappa)
+                - (1.0 - mu) * digamma((1.0 - mu) * kappa)
+                + digamma(kappa)
+            )
+    return score
+
+
 cpdef double het_conc_Q(
-        long[:, :, :] X, double[:] eta,
+        count_t[:, :, :] X, double[:] eta,
         double het_conc, int het_mode=0):
     """Evaluate the het-concentration M-step objective Q(c).
 
@@ -1244,7 +1521,7 @@ cpdef double het_conc_Q(
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2); X[k, j, 0] = ref reads,
         X[k, j, 1] = alt reads.
     eta : double[:]
@@ -1267,7 +1544,7 @@ cpdef double het_conc_Q(
 
 
 cdef double _het_conc_score_row(
-        long[:, :, :] X, int k, int J,
+        count_t[:, :, :] X, int k, int J,
         double het_conc, double h, double base, int het_mode) noexcept nogil:
     """Per-site contribution to dQ/dc, excluding the eta_k weight.
 
@@ -1277,7 +1554,7 @@ cdef double _het_conc_score_row(
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2).
     k : int
         Site index.
@@ -1322,7 +1599,7 @@ cdef double _het_conc_score_row(
 
 
 cpdef double het_conc_score(
-        long[:, :, :] X, double[:] eta,
+        count_t[:, :, :] X, double[:] eta,
         double het_conc, int het_mode=0):
     """Compute the score dQ/dc for the het-concentration M-step.
 
@@ -1333,7 +1610,7 @@ cpdef double het_conc_score(
 
     Parameters
     ----------
-    X : long[:, :, :]
+    X : count_t[:, :, :]
         Read count array of shape (M, J, 2); X[k, j, 0] = ref reads,
         X[k, j, 1] = alt reads.
     eta : double[:]

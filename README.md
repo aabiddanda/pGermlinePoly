@@ -42,7 +42,10 @@ Options:
   -g, --germline_vcf PATH         Input VCF for germline sample.
   -c, --config PATH               Input config file detailing clonal
                                   structure.  [required]
-  -t, --nthreads INTEGER          Number of threads.  [default: 1]
+  -t, --nthreads INTEGER RANGE    Number of threads. Caps every thread pool
+                                  the run uses: the OpenMP likelihood
+                                  kernels, NumPy/SciPy's BLAS, and htslib VCF
+                                  decoding.  [default: 1; x>=1]
   -a, --algo [L-BFGS-B|Powell|Nelder-Mead]
                                   Optimization algorithm for the EM M-step.
                                   [default: L-BFGS-B]
@@ -83,6 +86,15 @@ Options:
   --help                          Show this message and exit.
 ```
 
+### Threads (`-t/--nthreads`)
+
+`-t` caps every thread pool `pGermlinePoly` uses, and runs without `-t` use a single thread:
+
+| Component | Used for | Linux | macOS |
+|---|---|---|---|
+| OpenMP | E-step, likelihood and posterior kernels (most of the compute) | capped | capped |
+| htslib (cyvcf2) | VCF decompression when reading and writing | capped | capped |
+| BLAS (NumPy/SciPy) | matrix–vector products in the M-step (small) | capped | not capped (Apple Accelerate; set `VECLIB_MAXIMUM_THREADS`) |
 
 ### Configuration Structure
 

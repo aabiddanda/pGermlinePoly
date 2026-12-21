@@ -79,8 +79,7 @@ def test_m_step_increases_the_q_objective():
         log1m_phi = -np.log1p(np.exp(logit_phi))
         site = np.dot(eta, log_pi) + np.dot(1.0 - eta, log1m_pi)
         clone = (
-            (1.0 - eta)[:, None]
-            * (gammas * log_phi + (1.0 - gammas) * log1m_phi)
+            (1.0 - eta)[:, None] * (gammas * log_phi + (1.0 - gammas) * log1m_phi)
         ).sum()
         return site + clone
 
@@ -105,9 +104,7 @@ def test_kappa_objective_eta_weighting_is_exact(fn):
     gammas = rng.random((50, 6))
     eta = rng.random(50)
     folded = np.ascontiguousarray(1.0 - (1.0 - eta)[:, None] * (1.0 - gammas))
-    assert fn(X, gammas, 1e-3, 10.0, eta) == pytest.approx(
-        fn(X, folded, 1e-3, 10.0)
-    )
+    assert fn(X, gammas, 1e-3, 10.0, eta) == pytest.approx(fn(X, folded, 1e-3, 10.0))
 
 
 def test_kappa_score_ignores_sites_with_eta_one():
