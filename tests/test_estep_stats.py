@@ -86,7 +86,9 @@ def test_clone_annotations_reject_stats():
     M, J = 40, 5
     X = _sim_X(rng, M, J, 10)
     pg = ProbGermline(X, np.ones((M, 1)), Phi=rng.normal(size=(M, J, 1)))
-    st = EStepStats(np.zeros(M), np.zeros(1), np.zeros(1, np.int64), np.zeros(1, np.int64))
+    st = EStepStats(
+        np.zeros(M), np.zeros(1), np.zeros(1, np.int64), np.zeros(1, np.int64)
+    )
     with pytest.raises(ValueError):
         pg.m_step_lambda_beta(np.zeros(M), st, np.zeros(1), np.zeros(1))
     with pytest.raises(ValueError):
@@ -134,7 +136,9 @@ def test_m_step_kappa_does_not_retain_gammas():
     M, J = 3000, 40
     n = rng.poisson(15, (M, J))
     a = rng.binomial(n, rng.choice([0.002, 0.5], size=(M, 1)))
-    pg = ProbGermline(np.stack([n - a, a], -1), np.column_stack([np.ones(M), rng.normal(size=M)]))
+    pg = ProbGermline(
+        np.stack([n - a, a], -1), np.column_stack([np.ones(M), rng.normal(size=M)])
+    )
     old = gc.get_threshold()
     gc.disable()
     try:
@@ -150,3 +154,43 @@ def test_m_step_kappa_does_not_retain_gammas():
     finally:
         gc.enable()
         gc.set_threshold(*old)
+
+
+def test_set_num_threads_round_trips():
+    previous = pu.set_num_threads(2)
+    try:
+        assert pu.max_threads() == 2
+        assert pu.set_num_threads(1) == 2
+        assert pu.max_threads() == 1
+    finally:
+        pu.set_num_threads(previous)
+    assert pu.max_threads() == previous
+
+
+def test_set_num_threads_rejects_zero():
+    with pytest.raises(ValueError):
+        pu.set_num_threads(0)
+
+
+def test_e_step_stats_same_for_any_thread_count(model_inputs):
+    """The thread count is a speed setting only: results must not change."""
+    X, Theta, _ = model_inputs
+    pg = ProbGermline(X, Theta)
+    lam = np.array([-1.0, 0.4])
+    pair_index = pu.build_pair_index(pg.X)
+    previous = pu.max_threads()
+    try:
+        out = {}
+        for t in (1, 3):
+            pu.set_num_threads(t)
+            # A fresh work dict sizes the per-thread buffers from max_threads().
+            work = {}
+            eta, st = pg._e_step_stats(lam, 300.0, pair_index, work)
+            assert work["W_thread"].shape[0] == t
+            out[t] = (eta, st)
+    finally:
+        pu.set_num_threads(previous)
+    np.testing.assert_array_equal(out[1][0], out[3][0])
+    np.testing.assert_array_equal(out[1][1].G, out[3][1].G)
+    # Per-thread partial sums are added in a different grouping.
+    np.testing.assert_allclose(out[1][1].W, out[3][1].W, rtol=1e-12)

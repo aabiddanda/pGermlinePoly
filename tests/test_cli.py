@@ -1118,3 +1118,69 @@ def test_cli_version_header_present_for_every_mode(sim_vcf_paths, tmp_path, flag
     )
     assert result.exit_code == 0, result.output
     assert "##pGermlinePoly_version=" in out_fp.read_text()
+
+
+# ---------------------------------------------------------------------------
+# --nthreads caps every thread pool
+# ---------------------------------------------------------------------------
+
+
+def test_cli_nthreads_caps_and_restores_thread_pools(
+    sim_vcf_paths, tmp_path, monkeypatch
+):
+    """-t sets the OpenMP and BLAS limits for the run and restores them after."""
+    import poly_utils
+    from pGermlinePoly import cli as cli_mod
+
+    seen = {}
+
+    def spy_set_num_threads(n):
+        seen.setdefault("omp", []).append(n)
+        return poly_utils.set_num_threads(n)
+
+    real_limits = cli_mod.threadpool_limits
+
+    def spy_threadpool_limits(*args, **kwargs):
+        seen["blas"] = (args, kwargs)
+        return real_limits(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "set_num_threads", spy_set_num_threads)
+    monkeypatch.setattr(cli_mod, "threadpool_limits", spy_threadpool_limits)
+    before = poly_utils.max_threads()
+    out_fp = tmp_path / "out.vcf"
+    result = _run(
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "-t",
+            "2",
+            "-o",
+            out_fp,
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    # Set to 2 at the start, then restored to the previous value on close.
+    assert seen["omp"] == [2, before]
+    assert seen["blas"][1] == {"limits": 2, "user_api": "blas"}
+    assert poly_utils.max_threads() == before
+
+
+def test_cli_nthreads_rejects_zero(sim_vcf_paths, tmp_path):
+    result = _run(
+        [
+            "--vcf",
+            sim_vcf_paths.vcf_fp,
+            "--config",
+            sim_vcf_paths.cfg_fp,
+            "--em",
+            "-t",
+            "0",
+            "-o",
+            tmp_path / "out.vcf",
+        ]
+    )
+    assert result.exit_code == 2
+    assert "--nthreads" in result.output

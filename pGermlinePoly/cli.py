@@ -6,7 +6,10 @@ import rich_click as click
 import numpy as np
 from tqdm import tqdm
 from cyvcf2 import VCF, Writer
+from threadpoolctl import threadpool_limits
 import sys
+
+from poly_utils import set_num_threads
 
 from pGermlinePoly import (
     ProbGermline,
@@ -26,6 +29,29 @@ from pGermlinePoly.io import (
     is_af_annotation,
     annotation_transform_name,
 )
+
+
+def limit_threads(nthreads):
+    """Cap every thread pool of this process at ``nthreads`` for one command.
+
+    Sets the OpenMP thread count of the ``poly_utils`` kernels and limits
+    the BLAS pools NumPy and SciPy use. cyvcf2 receives ``nthreads``
+    separately when each VCF is opened. Both limits are restored when the
+    click command finishes, so in-process callers (e.g. tests using
+    ``CliRunner``) are left as they were.
+
+    Parameters
+    ----------
+    nthreads : int
+        Maximum number of threads, at least 1.
+    """
+    previous = set_num_threads(nthreads)
+    blas_limiter = threadpool_limits(limits=nthreads, user_api="blas")
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(lambda: set_num_threads(previous))
+        ctx.call_on_close(blas_limiter.restore_original_limits)
+    logging.info("Using at most %d thread(s).", nthreads)
 
 
 def setup_logging(logfile=None):
@@ -83,9 +109,12 @@ def setup_logging(logfile=None):
     "--nthreads",
     "-t",
     required=False,
-    type=int,
+    type=click.IntRange(min=1),
     default=1,
-    help="Number of threads.",
+    help=(
+        "Number of threads. Caps every thread pool the run uses: the OpenMP "
+        "likelihood kernels, NumPy/SciPy's BLAS, and htslib VCF decoding."
+    ),
 )
 @click.option(
     "--algo",
@@ -262,6 +291,7 @@ def main(
     Optional flags add ``lrtGermlinePoly``, ``lodMutect``, and ``rhobeta``.
     """
     setup_logging(logfile)
+    limit_threads(nthreads)
     if not any([em, lrt, mutect2, betabinomial, geno]):
         raise click.UsageError(
             "At least one of --em, --lrt, --mutect2, or --betabinomial must be specified."

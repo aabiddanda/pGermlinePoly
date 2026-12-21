@@ -1285,6 +1285,35 @@ cpdef int max_threads():
     return openmp.omp_get_max_threads()
 
 
+cpdef int set_num_threads(int n):
+    """Set the number of OpenMP threads every ``prange`` in this module uses.
+
+    Applies to parallel regions started from the calling thread, which is
+    where all of this module's kernels are called from. ``max_threads``
+    reports the new value, so buffers sized from it stay consistent.
+
+    Parameters
+    ----------
+    n : int
+        Number of threads, at least 1.
+
+    Returns
+    -------
+    int
+        The previous value, so callers can restore it.
+
+    Raises
+    ------
+    ValueError
+        If ``n`` is less than 1.
+    """
+    if n < 1:
+        raise ValueError(f"number of threads must be at least 1, got {n}")
+    cdef int previous = openmp.omp_get_max_threads()
+    openmp.omp_set_num_threads(n)
+    return previous
+
+
 def build_pair_index(count_t[:, :, :] X):
     """Index the distinct (alt, ref) read pairs that occur in X.
 
