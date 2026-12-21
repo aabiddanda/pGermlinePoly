@@ -27,32 +27,6 @@ from scipy.stats import beta, binom, chi2, norm, poisson, uniform
 logger = logging.getLogger(__name__)
 
 
-class EStepStats:
-    r"""Sufficient statistics of an E-step without clone-level annotations.
-
-    Stands in for the (M, J) clone responsibility matrix ``gammas`` in the
-    M-steps, which only ever need these sums of it:
-
-    Attributes
-    ----------
-    G : numpy.ndarray
-        Per-site totals :math:`G_k = \sum_j \gamma_{kj}`, shape (M,).
-    W : numpy.ndarray
-        Per-read-pair weights :math:`W_s = \sum (1-\eta_k)(1-\gamma_{kj})`
-        over cells whose (alt, ref) counts equal pair s, shape (P,).
-    pair_alt, pair_ref : numpy.ndarray
-        int64 alt and ref counts of each pair, shape (P,).
-    """
-
-    __slots__ = ("G", "W", "pair_alt", "pair_ref")
-
-    def __init__(self, G, W, pair_alt, pair_ref):
-        self.G = G
-        self.W = W
-        self.pair_alt = pair_alt
-        self.pair_ref = pair_ref
-
-
 class ReadCountUtils:
     """Shared utilities for classes backed by an (M, J, 2) biallelic read-count array.
 
@@ -810,12 +784,13 @@ class ProbGermline(ReadCountUtils):
         return eta, gammas
 
     def _e_step_stats(self, lambdas, kappa, pair_index, work=None):
-        """Run the E-step without storing clone responsibilities.
+        r"""Run the E-step without storing clone responsibilities.
 
         Only valid without clone-level annotations (``B == 0``). Computes the
         same responsibilities as :meth:`_e_step` but returns them reduced to
-        the sufficient statistics the M-steps use (see :class:`EStepStats`),
-        so no (M, J) float array is allocated.
+        the two sums of ``gammas`` the M-steps use, so no (M, J) float array
+        is allocated: ``G`` for :meth:`m_step_lambda_beta` (``gamma_sums``)
+        and ``W`` for :meth:`_m_step_kappa` (``pair_weights``).
 
         Parameters
         ----------
@@ -832,8 +807,12 @@ class ProbGermline(ReadCountUtils):
         -------
         eta : numpy.ndarray
             Site-level posterior probabilities P(z_k = het | data), shape (M,).
-        stats : EStepStats
-            Sufficient statistics replacing ``gammas``.
+        G : numpy.ndarray
+            Per-site totals :math:`G_k = \sum_j \gamma_{kj}`, shape (M,).
+        W : numpy.ndarray
+            Per-read-pair weights :math:`W_s = \sum (1-\eta_k)(1-\gamma_{kj})`
+            over the cells whose (alt, ref) counts equal pair s of
+            ``pair_index``, shape (P,).
         """
         if self.B != 0:
             raise ValueError(
@@ -864,9 +843,11 @@ class ProbGermline(ReadCountUtils):
             self.het_conc,
             self._het_mode_code,
         )
-        return eta, EStepStats(G, W_thread.sum(axis=0), pair_alt, pair_ref)
+        return eta, G, W_thread.sum(axis=0)
 
-    def m_step_lambda_beta(self, eta, gammas, lambdas0, betas0, algo="L-BFGS-B"):
+    def m_step_lambda_beta(
+        self, eta, gammas, lambdas0, betas0, algo="L-BFGS-B", *, gamma_sums=None
+    ):
         r"""Run the M-step to update annotation weights via weighted logistic regression.
 
         Maximises the EM lower bound Q with respect to
@@ -896,16 +877,20 @@ class ProbGermline(ReadCountUtils):
         ----------
         eta : numpy.ndarray
             Site-level responsibilities from the E-step, shape (M,).
-        gammas : numpy.ndarray or EStepStats
-            Clone-level responsibilities from the E-step, shape (M, J), or
-            their sufficient statistics from :meth:`_e_step_stats` (only
-            without clone-level annotations).
+        gammas : numpy.ndarray or None
+            Clone-level responsibilities from the E-step, shape (M, J). May be
+            None when ``gamma_sums`` is given.
         lambdas0 : numpy.ndarray
             Initial site-level annotation weights, shape (L,).
         betas0 : numpy.ndarray
             Initial clone-level annotation weights, shape (B,).
         algo : str, optional
             Scipy minimisation algorithm. Default is ``"L-BFGS-B"``.
+        gamma_sums : numpy.ndarray or None, optional
+            Per-site totals :math:`\sum_j \gamma_{kj}`, shape (M,), as returned
+            by :meth:`_e_step_stats`. Without clone-level annotations these are
+            all the M-step needs from ``gammas``, and they take precedence over
+            it. Not accepted with clone-level annotations (``B > 0``).
 
         Returns
         -------
@@ -932,7 +917,12 @@ class ProbGermline(ReadCountUtils):
             # term depends on gammas only through G_k = sum_j gamma_kj:
             #   sum_j [...] = G_k x_k + J log sigma(-x_k).
             # O(M) per evaluation; gammas is read once, here.
-            G = gammas.G if isinstance(gammas, EStepStats) else gammas.sum(axis=1)
+            if gamma_sums is not None:
+                G = gamma_sums
+            elif gammas is not None:
+                G = gammas.sum(axis=1)
+            else:
+                raise ValueError("need gammas or gamma_sums")
             wG = w_site * G  # (M,)
             # Combined site + clone weights on x_k and log sigma(-x_k).
             a_lin = eta + wG  # coefficient of x_k
@@ -947,10 +937,10 @@ class ProbGermline(ReadCountUtils):
                 return val, grad_lam
 
         else:
-            if isinstance(gammas, EStepStats):
+            if gammas is None or gamma_sums is not None:
                 raise ValueError(
                     "clone-level annotations need the full (M, J) gammas, "
-                    "not EStepStats"
+                    "not gamma_sums"
                 )
 
             # Clone-level annotations: logit_phi is genuinely (M, J). Keep
@@ -1273,7 +1263,9 @@ class ProbGermline(ReadCountUtils):
             c_hat = self.het_conc
         return float(c_hat)
 
-    def _m_step_kappa(self, gammas, eta=None, kappa=None):
+    def _m_step_kappa(
+        self, gammas, eta=None, kappa=None, *, pair_index=None, pair_weights=None
+    ):
         """Run the M-step to update kappa via Brent's method on the score function.
 
         The score dQ/dkappa is evaluated by the Cython
@@ -1288,11 +1280,9 @@ class ProbGermline(ReadCountUtils):
 
         Parameters
         ----------
-        gammas : numpy.ndarray or EStepStats
-            Clone-level responsibilities from the E-step, shape (M, J), or
-            their sufficient statistics from :meth:`_e_step_stats`, whose
-            pair weights already include the (1 - eta_k) factor (``eta`` is
-            then ignored).
+        gammas : numpy.ndarray or None
+            Clone-level responsibilities from the E-step, shape (M, J). May be
+            None when ``pair_weights`` is given.
         eta : numpy.ndarray or None, optional
             Site-level responsibilities from the E-step, shape (M,). The
             Beta-Binomial error term only appears on the non-germline branch,
@@ -1302,6 +1292,14 @@ class ProbGermline(ReadCountUtils):
             The current kappa iterate, returned unchanged if no update can be
             made. None falls back to ``self.kappa``, which is only the current
             iterate when the caller keeps that attribute in sync.
+        pair_index : tuple or None, optional
+            Output of :func:`poly_utils.build_pair_index` for ``self.X``.
+            Required with ``pair_weights``.
+        pair_weights : numpy.ndarray or None, optional
+            Per-read-pair weights from :meth:`_e_step_stats`, shape (P,). They
+            already include the (1 - eta_k) factor, so ``eta`` is ignored, and
+            the score is evaluated over the P distinct read pairs instead of
+            all (M, J) cells. Takes precedence over ``gammas``.
 
         Returns
         -------
@@ -1310,11 +1308,15 @@ class ProbGermline(ReadCountUtils):
         """
         kappa_cur = float(self.kappa if kappa is None else kappa)
         eta_w = None if eta is None else np.ascontiguousarray(eta, dtype=np.float64)
-        if isinstance(gammas, EStepStats):
-            st = gammas
+        if pair_weights is not None:
+            if pair_index is None:
+                raise ValueError("pair_weights needs the matching pair_index")
+            _, _, pair_alt, pair_ref = pair_index
             score_fn = lambda k: kappa_score_pairs(
-                st.pair_alt, st.pair_ref, st.W, self.mu, k
+                pair_alt, pair_ref, pair_weights, self.mu, k
             )
+        elif gammas is None:
+            raise ValueError("need gammas or pair_weights")
         else:
             score_fn = lambda k: kappa_score(self.X, gammas, self.mu, k, eta_w)
         lo, hi = 1e-2, 1e6
@@ -1337,7 +1339,7 @@ class ProbGermline(ReadCountUtils):
             # this, every EM iteration's gammas outlived its iteration (memory
             # grew by one (M, J) array per iteration until a full collection).
             # Rebinding the captured names empties the closure cells.
-            gammas = st = eta_w = None  # noqa: F841
+            gammas = eta_w = pair_weights = None  # noqa: F841
         return float(kappa_hat)
 
     def em_algo(
@@ -1425,18 +1427,27 @@ class ProbGermline(ReadCountUtils):
 
             # E-step. Without clone-level annotations the M-steps only need
             # sums of gammas, so the (M, J) matrix is never stored.
+            gammas = gamma_sums = pair_weights = None
             if use_stats:
-                eta, gammas = self._e_step_stats(lambdas, kappa, pair_index, work)
+                eta, gamma_sums, pair_weights = self._e_step_stats(
+                    lambdas, kappa, pair_index, work
+                )
             else:
                 eta, gammas = self._e_step(lambdas, betas, kappa)
 
             # M-step: logistic weights
             lambdas, betas = self.m_step_lambda_beta(
-                eta, gammas, lambdas, betas, algo=algo
+                eta, gammas, lambdas, betas, algo=algo, gamma_sums=gamma_sums
             )
 
             # M-step: kappa (Brent on Cython score function)
-            kappa = self._m_step_kappa(gammas, eta, kappa)
+            kappa = self._m_step_kappa(
+                gammas,
+                eta,
+                kappa,
+                pair_index=pair_index,
+                pair_weights=pair_weights,
+            )
             self.kappa = kappa  # keep object state in sync with the iterate
 
             # M-step: het VAF concentration (opt-in; see fit_het_conc)

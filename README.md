@@ -94,14 +94,7 @@ Options:
 |---|---|---|---|
 | OpenMP | E-step, likelihood and posterior kernels (most of the compute) | capped | capped |
 | htslib (cyvcf2) | VCF decompression when reading and writing | capped | capped |
-| BLAS (NumPy/SciPy) | matrix–vector products in the M-step (small) | capped | not capped |
-
-On Linux, the NumPy/SciPy wheels use OpenBLAS (or MKL under conda), which `pGermlinePoly` limits at runtime. On macOS they use Apple Accelerate, which ignores runtime limits. To cap it as well, set its thread count before starting the run:
-
-```
-VECLIB_MAXIMUM_THREADS=4 pGermlinePoly -t 4 ...
-```
-
+| BLAS (NumPy/SciPy) | matrix–vector products in the M-step (small) | capped | not capped (Apple Accelerate; set `VECLIB_MAXIMUM_THREADS`) |
 
 ### Configuration Structure
 

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import poly_utils as pu
-from pGermlinePoly.pGermlinePoly import EStepStats, ProbGermline
+from pGermlinePoly.pGermlinePoly import ProbGermline
 
 
 def _sim_X(rng, M, J, depth):
@@ -50,17 +50,18 @@ def test_e_step_stats_matches_full_gammas(model_inputs, het_conc, het_mode):
     lam = np.array([-1.0, 0.4])
     kappa = 300.0
     eta0, gam = pg._e_step(lam, np.zeros(0), kappa)
-    eta1, st = pg._e_step_stats(lam, kappa, pu.build_pair_index(pg.X))
+    _, _, pair_alt, pair_ref = pair_index = pu.build_pair_index(pg.X)
+    eta1, G, W = pg._e_step_stats(lam, kappa, pair_index)
     np.testing.assert_array_equal(eta0, eta1)
-    np.testing.assert_allclose(st.G, gam.sum(axis=1), rtol=1e-12, atol=1e-300)
+    np.testing.assert_allclose(G, gam.sum(axis=1), rtol=1e-12, atol=1e-300)
     for k in (0.3, 7.0, 1e3, 1e6):
         np.testing.assert_allclose(
-            pu.kappa_score_pairs(st.pair_alt, st.pair_ref, st.W, pg.mu, k),
+            pu.kappa_score_pairs(pair_alt, pair_ref, W, pg.mu, k),
             pu.kappa_score(pg.X, gam, pg.mu, k, eta0),
             rtol=1e-11,
         )
         np.testing.assert_allclose(
-            pu.kappa_Q_pairs(st.pair_alt, st.pair_ref, st.W, pg.mu, k),
+            pu.kappa_Q_pairs(pair_alt, pair_ref, W, pg.mu, k),
             pu.kappa_Q(pg.X, gam, pg.mu, k, eta0),
             rtol=1e-11,
         )
@@ -71,12 +72,13 @@ def test_m_steps_accept_stats(model_inputs):
     pg = ProbGermline(X, Theta)
     lam = np.array([-1.0, 0.4])
     eta0, gam = pg._e_step(lam, np.zeros(0), 300.0)
-    eta1, st = pg._e_step_stats(lam, 300.0, pu.build_pair_index(pg.X))
+    pair_index = pu.build_pair_index(pg.X)
+    eta1, G, W = pg._e_step_stats(lam, 300.0, pair_index)
     l0, _ = pg.m_step_lambda_beta(eta0, gam, np.zeros(2), np.zeros(0))
-    l1, _ = pg.m_step_lambda_beta(eta1, st, np.zeros(2), np.zeros(0))
+    l1, _ = pg.m_step_lambda_beta(eta1, None, np.zeros(2), np.zeros(0), gamma_sums=G)
     np.testing.assert_allclose(l0, l1, rtol=1e-9, atol=1e-12)
     k0 = pg._m_step_kappa(gam, eta0, 100.0)
-    k1 = pg._m_step_kappa(st, eta1, 100.0)
+    k1 = pg._m_step_kappa(None, eta1, 100.0, pair_index=pair_index, pair_weights=W)
     # Brent's xtol/rtol is 1e-6, so agreement is only expected to that level.
     assert k1 == pytest.approx(k0, rel=1e-5)
 
@@ -86,11 +88,10 @@ def test_clone_annotations_reject_stats():
     M, J = 40, 5
     X = _sim_X(rng, M, J, 10)
     pg = ProbGermline(X, np.ones((M, 1)), Phi=rng.normal(size=(M, J, 1)))
-    st = EStepStats(
-        np.zeros(M), np.zeros(1), np.zeros(1, np.int64), np.zeros(1, np.int64)
-    )
     with pytest.raises(ValueError):
-        pg.m_step_lambda_beta(np.zeros(M), st, np.zeros(1), np.zeros(1))
+        pg.m_step_lambda_beta(
+            np.zeros(M), None, np.zeros(1), np.zeros(1), gamma_sums=np.zeros(M)
+        )
     with pytest.raises(ValueError):
         pg._e_step_stats(np.zeros(1), 100.0, pu.build_pair_index(pg.X))
 
@@ -185,12 +186,23 @@ def test_e_step_stats_same_for_any_thread_count(model_inputs):
             pu.set_num_threads(t)
             # A fresh work dict sizes the per-thread buffers from max_threads().
             work = {}
-            eta, st = pg._e_step_stats(lam, 300.0, pair_index, work)
+            out[t] = pg._e_step_stats(lam, 300.0, pair_index, work)
             assert work["W_thread"].shape[0] == t
-            out[t] = (eta, st)
     finally:
         pu.set_num_threads(previous)
     np.testing.assert_array_equal(out[1][0], out[3][0])
-    np.testing.assert_array_equal(out[1][1].G, out[3][1].G)
+    np.testing.assert_array_equal(out[1][1], out[3][1])
     # Per-thread partial sums are added in a different grouping.
-    np.testing.assert_allclose(out[1][1].W, out[3][1].W, rtol=1e-12)
+    np.testing.assert_allclose(out[1][2], out[3][2], rtol=1e-12)
+
+
+def test_m_steps_need_gammas_or_stats():
+    rng = np.random.default_rng(1)
+    M, J = 30, 4
+    pg = ProbGermline(_sim_X(rng, M, J, 10), np.ones((M, 1)))
+    with pytest.raises(ValueError, match="gamma_sums"):
+        pg.m_step_lambda_beta(np.zeros(M), None, np.zeros(1), np.zeros(0))
+    with pytest.raises(ValueError, match="pair_weights"):
+        pg._m_step_kappa(None, np.zeros(M), 100.0)
+    with pytest.raises(ValueError, match="pair_index"):
+        pg._m_step_kappa(None, np.zeros(M), 100.0, pair_weights=np.ones(3))

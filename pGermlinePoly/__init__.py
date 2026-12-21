@@ -10,7 +10,7 @@ Modules exported are:
 * BetaOverdispersion: class for estimating overdispersion indicative of somatic variants using Beta-binomial model.
 """
 
-__version__ = "0.0.7"
+__version__ = "0.0.7b"
 
 from .io import *  # noqa
 from .pGermlinePoly import ClonalSim, MutectLOD, ProbGermline, BetaOverdispersion  # noqa
