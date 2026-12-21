@@ -12,11 +12,16 @@ from poly_utils import (
     log_posterior_germline,
     observed_loglik_site,
     e_step_all,
+    e_step_stats,
+    build_pair_index,
+    max_threads,
     kappa_score,
+    kappa_score_pairs,
+    het_conc_score,
     sum_log_betabinom,
 )
 from scipy.optimize import minimize, minimize_scalar, brentq
-from scipy.special import expit
+from scipy.special import expit, gammaln, log_expit
 from scipy.stats import beta, binom, chi2, norm, poisson, uniform
 
 logger = logging.getLogger(__name__)
@@ -31,7 +36,7 @@ class ReadCountUtils:
 
     @staticmethod
     def validate_X(X):
-        """Validate shape and return a contiguous int64 copy.
+        """Validate shape and return a contiguous integer read-count array.
 
         Parameters
         ----------
@@ -42,7 +47,10 @@ class ReadCountUtils:
         Returns
         -------
         numpy.ndarray
-            Contiguous int64 array of the same shape.
+            Contiguous array of the same shape. int32 and int64 input keep
+            their dtype (no copy if already contiguous, so callers that share
+            X keep sharing it); any other dtype is converted to int64. The
+            CLI passes int32, which halves the largest array in memory.
 
         Raises
         ------
@@ -54,6 +62,8 @@ class ReadCountUtils:
                 "X must be a 3-D array with shape[-1] == 2 "
                 f"(ref, alt per clone), got shape {X.shape}"
             )
+        if X.dtype in (np.int32, np.int64):
+            return np.ascontiguousarray(X)
         return np.ascontiguousarray(X, dtype=np.int64)
 
     @property
@@ -127,7 +137,16 @@ class ProbGermline(ReadCountUtils):
         Default is 1e-3.
     """
 
-    def __init__(self, X, Theta, Phi=None, kappa=100.0, mu=1e-3):
+    def __init__(
+        self,
+        X,
+        Theta,
+        Phi=None,
+        kappa=100.0,
+        mu=1e-3,
+        het_conc=np.inf,
+        het_mode="site",
+    ):
         self.X = self.validate_X(X)
         self.M, self.J, _ = self.X.shape
         assert Theta.ndim == 2
@@ -149,6 +168,11 @@ class ProbGermline(ReadCountUtils):
 
         self.kappa = float(kappa)
         self.mu = float(mu)
+        self.het_conc = float(het_conc)
+        if het_mode not in ("site", "clone"):
+            raise ValueError(f"het_mode must be 'site' or 'clone', got {het_mode!r}")
+        self.het_mode = het_mode
+        self._het_mode_code = 0 if het_mode == "site" else 1
         self.vaf = None
         self.logl_vaf = None
 
@@ -457,6 +481,8 @@ class ProbGermline(ReadCountUtils):
                 logit_pi=logit_pi[k],
                 mu=self.mu,
                 kappa=kappa,
+                het_conc=self.het_conc,
+                het_mode=self._het_mode_code,
             )
         return post_k
 
@@ -601,7 +627,7 @@ class ProbGermline(ReadCountUtils):
         # Per-genotype log-likelihoods summed across clones (binomial kernel, no comb. term)
         log_lik = np.empty((self.M, 3))
         log_lik[:, 0] = np.sum(alt * np.log(eps) + ref * np.log(1.0 - eps), axis=1)
-        log_lik[:, 1] = np.sum((alt + ref) * np.log(0.5), axis=1)
+        log_lik[:, 1] = self._log_lik_het(alt, ref)
         log_lik[:, 2] = np.sum(alt * np.log(1.0 - eps) + ref * np.log(eps), axis=1)
 
         # Genotype prior
@@ -684,6 +710,8 @@ class ProbGermline(ReadCountUtils):
                 logit_pi=logit_pi[k],
                 mu=self.mu,
                 kappa=kappa,
+                het_conc=self.het_conc,
+                het_mode=self._het_mode_code,
             )
         return logll
 
@@ -742,10 +770,84 @@ class ProbGermline(ReadCountUtils):
         logit_pi = self._compute_logit_pi(lambdas, betas)  # (M,)
         eta = np.zeros(self.M, dtype=np.float64)
         gammas = np.zeros((self.M, self.J), dtype=np.float64)
-        e_step_all(self.X, logit_phi, logit_pi, self.mu, kappa, eta, gammas)
+        e_step_all(
+            self.X,
+            logit_phi,
+            logit_pi,
+            self.mu,
+            kappa,
+            eta,
+            gammas,
+            self.het_conc,
+            self._het_mode_code,
+        )
         return eta, gammas
 
-    def m_step_lambda_beta(self, eta, gammas, lambdas0, betas0, algo="L-BFGS-B"):
+    def _e_step_stats(self, lambdas, kappa, pair_index, work=None):
+        r"""Run the E-step without storing clone responsibilities.
+
+        Only valid without clone-level annotations (``B == 0``). Computes the
+        same responsibilities as :meth:`_e_step` but returns them reduced to
+        the two sums of ``gammas`` the M-steps use, so no (M, J) float array
+        is allocated: ``G`` for :meth:`m_step_lambda_beta` (``gamma_sums``)
+        and ``W`` for :meth:`_m_step_kappa` (``pair_weights``).
+
+        Parameters
+        ----------
+        lambdas : numpy.ndarray
+            Site-level annotation weights, shape (L,).
+        kappa : float
+            Beta-Binomial concentration parameter.
+        pair_index : tuple
+            Output of :func:`poly_utils.build_pair_index` for ``self.X``.
+        work : dict, optional
+            Buffers reused across EM iterations (filled on first use).
+
+        Returns
+        -------
+        eta : numpy.ndarray
+            Site-level posterior probabilities P(z_k = het | data), shape (M,).
+        G : numpy.ndarray
+            Per-site totals :math:`G_k = \sum_j \gamma_{kj}`, shape (M,).
+        W : numpy.ndarray
+            Per-read-pair weights :math:`W_s = \sum (1-\eta_k)(1-\gamma_{kj})`
+            over the cells whose (alt, ref) counts equal pair s of
+            ``pair_index``, shape (P,).
+        """
+        if self.B != 0:
+            raise ValueError(
+                "_e_step_stats requires no clone-level annotations (B == 0)"
+            )
+        dense, keys, pair_alt, pair_ref = pair_index
+        work = {} if work is None else work
+        if not work:
+            T = max(1, int(max_threads()))
+            work["W_thread"] = np.zeros((T, keys.shape[0]), dtype=np.float64)
+            work["scratch"] = np.empty((T, 2 * self.J), dtype=np.float64)
+        W_thread = work["W_thread"]
+        W_thread.fill(0.0)
+        logit_pi = self._compute_logit_pi(lambdas, None)
+        eta = np.empty(self.M, dtype=np.float64)
+        G = np.empty(self.M, dtype=np.float64)
+        e_step_stats(
+            self.X,
+            logit_pi,
+            self.mu,
+            kappa,
+            eta,
+            G,
+            dense,
+            keys,
+            W_thread,
+            work["scratch"],
+            self.het_conc,
+            self._het_mode_code,
+        )
+        return eta, G, W_thread.sum(axis=0)
+
+    def m_step_lambda_beta(
+        self, eta, gammas, lambdas0, betas0, algo="L-BFGS-B", *, gamma_sums=None
+    ):
         r"""Run the M-step to update annotation weights via weighted logistic regression.
 
         Maximises the EM lower bound Q with respect to
@@ -756,8 +858,15 @@ class ProbGermline(ReadCountUtils):
            Q(\boldsymbol{\lambda}, \boldsymbol{\beta}) =
                \sum_k \bigl[\eta_k \log \sigma(\pi_k)
                    + (1-\eta_k)\log(1-\sigma(\pi_k))\bigr]
-               + \sum_{k,j} \bigl[\gamma_{kj} \log \sigma(\phi_{kj})
+               + \sum_k (1 - \eta_k) \sum_j
+                   \bigl[\gamma_{kj} \log \sigma(\phi_{kj})
                    + (1-\gamma_{kj})\log(1-\sigma(\phi_{kj}))\bigr]
+
+        The carrier indicator :math:`c_{kj}` exists only on the non-germline
+        branch, and :math:`\gamma_{kj}` is conditional on :math:`z_k = 0`, so
+        :math:`E[(1-z_k)c_{kj}] = (1-\eta_k)\gamma_{kj}`. Dropping the
+        :math:`(1-\eta_k)` factor makes Q cease to minorise the observed
+        log-likelihood and breaks the EM ascent guarantee.
 
         where :math:`\pi_k = \boldsymbol{\theta}_k^\top \boldsymbol{\lambda}`
         and :math:`\phi_{kj} = \boldsymbol{\theta}_k^\top \boldsymbol{\lambda}
@@ -768,14 +877,20 @@ class ProbGermline(ReadCountUtils):
         ----------
         eta : numpy.ndarray
             Site-level responsibilities from the E-step, shape (M,).
-        gammas : numpy.ndarray
-            Clone-level responsibilities from the E-step, shape (M, J).
+        gammas : numpy.ndarray or None
+            Clone-level responsibilities from the E-step, shape (M, J). May be
+            None when ``gamma_sums`` is given.
         lambdas0 : numpy.ndarray
             Initial site-level annotation weights, shape (L,).
         betas0 : numpy.ndarray
             Initial clone-level annotation weights, shape (B,).
         algo : str, optional
             Scipy minimisation algorithm. Default is ``"L-BFGS-B"``.
+        gamma_sums : numpy.ndarray or None, optional
+            Per-site totals :math:`\sum_j \gamma_{kj}`, shape (M,), as returned
+            by :meth:`_e_step_stats`. Without clone-level annotations these are
+            all the M-step needs from ``gammas``, and they take precedence over
+            it. Not accepted with clone-level annotations (``B > 0``).
 
         Returns
         -------
@@ -790,47 +905,74 @@ class ProbGermline(ReadCountUtils):
         Theta = self.Theta  # (M, L)
         Phi = self.Phi  # (M, J, B) or None
         Phi_bar = self.Phi_bar  # (M, B) or None
-
-        def neg_Q_and_grad(params):
-            lam = params[:L]
-            bet = params[L:]
-
-            logit_pi = Theta @ lam
-            if B > 0:
-                logit_pi = logit_pi + Phi_bar @ bet
-
-            site_part = logit_pi[:, None]  # (M, 1)
-            if B > 0:
-                clone_part = np.einsum("mjb,b->mj", Phi, bet)  # (M, J)
-                logit_phi = site_part + clone_part
+        J = self.J
+        # Carrier terms live on the non-germline branch only.
+        w_site = 1.0 - eta  # (M,)
+        # Memory: L-BFGS-B itself only keeps O(L + B) state; the (M, J)
+        # cost is entirely in this objective, which runs ~40 times per
+        # M-step. Both paths use log sigma(x) - log sigma(-x) = x, so
+        #   g log sigma(x) + (1 - g) log sigma(-x) = g x + log sigma(-x).
+        if B == 0:
+            # logit_phi[k, j] = logit_pi[k] for every clone, so the clone
+            # term depends on gammas only through G_k = sum_j gamma_kj:
+            #   sum_j [...] = G_k x_k + J log sigma(-x_k).
+            # O(M) per evaluation; gammas is read once, here.
+            if gamma_sums is not None:
+                G = gamma_sums
+            elif gammas is not None:
+                G = gammas.sum(axis=1)
             else:
-                logit_phi = np.broadcast_to(site_part, (self.M, self.J))
+                raise ValueError("need gammas or gamma_sums")
+            wG = w_site * G  # (M,)
+            # Combined site + clone weights on x_k and log sigma(-x_k).
+            a_lin = eta + wG  # coefficient of x_k
+            a_log = 1.0 + J * w_site  # coefficient of log sigma(-x_k)
 
-            log_pi   = -np.log1p(np.exp(-logit_pi))
-            log1m_pi = -np.log1p(np.exp(logit_pi))
-            log_phi   = -np.log1p(np.exp(-logit_phi))
-            log1m_phi = -np.log1p(np.exp(logit_phi))
+            def neg_Q_and_grad(params):
+                x = Theta @ params  # logit_pi, (M,)
+                val = -(np.dot(a_lin, x) + np.dot(a_log, log_expit(-x))) / M
+                # d/dx [a_lin x + a_log log sigma(-x)] = a_lin - a_log sigma(x)
+                resid = a_lin - a_log * expit(x)
+                grad_lam = -(Theta.T @ resid) / M
+                return val, grad_lam
 
-            site_term  = np.dot(eta, log_pi) + np.dot(1.0 - eta, log1m_pi)
-            clone_term = (gammas * log_phi + (1.0 - gammas) * log1m_phi).sum()
-            val = -(site_term + clone_term) / M
+        else:
+            if gammas is None or gamma_sums is not None:
+                raise ValueError(
+                    "clone-level annotations need the full (M, J) gammas, "
+                    "not gamma_sums"
+                )
 
-            # Analytical gradient (avoids numerical differentiation at large M)
-            sig_pi  = expit(logit_pi)   # (M,)
-            sig_phi = expit(logit_phi)  # (M, J)
-            resid_pi  = eta - sig_pi                     # (M,)
-            resid_phi = gammas - sig_phi                 # (M, J)
+            # Clone-level annotations: logit_phi is genuinely (M, J). Keep
+            # two (M, J) work buffers alive (logit_phi and one scratch)
+            # instead of the 5-6 temporaries of the naive expression.
+            def neg_Q_and_grad(params):
+                lam = params[:L]
+                bet = params[L:]
 
-            grad_lam = -Theta.T @ (resid_pi + resid_phi.sum(axis=1)) / M
-            if B > 0:
-                grad_bet = -(
-                    Phi_bar.T @ resid_pi
-                    + np.einsum("mj,mjb->b", resid_phi, Phi)
-                ) / M
-            else:
-                grad_bet = np.empty(0)
+                logit_pi = Theta @ lam + Phi_bar @ bet  # (M,)
+                logit_phi = np.einsum("mjb,b->mj", Phi, bet)  # (M, J), new
+                logit_phi += logit_pi[:, None]
 
-            return val, np.concatenate([grad_lam, grad_bet])
+                site_term = np.dot(eta, logit_pi) + log_expit(-logit_pi).sum()
+                scratch = np.negative(logit_phi)  # (M, J)
+                log_expit(scratch, out=scratch)
+                per_site = np.einsum("mj,mj->m", gammas, logit_phi)
+                per_site += scratch.sum(axis=1)
+                clone_term = np.dot(w_site, per_site)
+                val = -(site_term + clone_term) / M
+
+                # Analytical gradient (avoids numerical differentiation at large M)
+                resid_pi = eta - expit(logit_pi)  # (M,)
+                resid_phi = expit(logit_phi, out=scratch)
+                np.subtract(gammas, resid_phi, out=resid_phi)
+                resid_phi *= w_site[:, None]  # w (gamma - sigma(phi)), (M, J)
+
+                grad_lam = -Theta.T @ (resid_pi + resid_phi.sum(axis=1)) / M
+                grad_bet = (
+                    -(Phi_bar.T @ resid_pi + np.einsum("mj,mjb->b", resid_phi, Phi)) / M
+                )
+                return val, np.concatenate([grad_lam, grad_bet])
 
         bounds = [(-20.0, 20.0)] * (L + B)
         opt = minimize(
@@ -852,32 +994,352 @@ class ProbGermline(ReadCountUtils):
             )
         return opt.x[:L], opt.x[L:]
 
-    def _m_step_kappa(self, gammas):
-        """Run the M-step to update kappa via Brent's method on the score function.
+    def _log_lik_het(self, alt, ref):
+        """Compute the per-site heterozygote log-likelihood for all M sites.
 
-        The score dQ/dkappa is evaluated by the Cython
-        :func:`~poly_utils.kappa_score` function. Brent's method is applied
-        over [1e-2, 1e6]; if no sign change is found the current kappa is
-        kept, as in Eqs. 13-14.
+        Mirrors the Cython het kernel used by :meth:`post_prob_poly`: a fixed
+        p = 0.5 binomial when ``self.het_conc`` is infinite, otherwise a
+        symmetric Beta(c/2, c/2) VAF prior integrated out either once per site
+        (``het_mode="site"``) or once per clone (``het_mode="clone"``).
 
         Parameters
         ----------
-        gammas : numpy.ndarray
-            Clone-level responsibilities from the E-step, shape (M, J).
+        alt : numpy.ndarray
+            Alternative read counts, shape (M, J).
+        ref : numpy.ndarray
+            Reference read counts, shape (M, J).
+
+        Returns
+        -------
+        numpy.ndarray
+            Heterozygote log-likelihoods of shape (M,), binomial coefficient
+            omitted to match the somatic term.
+        """
+        n = alt + ref
+        c = self.het_conc
+        if not (c > 0.0 and c < 1e12):
+            return np.sum(n * np.log(0.5), axis=1)
+        h = 0.5 * c
+        log_norm = gammaln(c) - 2.0 * gammaln(h)
+        if self._het_mode_code == 0:
+            a_tot, n_tot = alt.sum(axis=1), n.sum(axis=1)
+            return (
+                gammaln(a_tot + h)
+                + gammaln(n_tot - a_tot + h)
+                - gammaln(n_tot + c)
+                + log_norm
+            )
+        return np.sum(
+            gammaln(alt + h) + gammaln(ref + h) - gammaln(n + c) + log_norm,
+            axis=1,
+        )
+
+    def _het_calibration_mask(
+        self,
+        method="window",
+        vaf_window=(0.42, 0.58),
+        eta_thresh=0.99,
+        mask=None,
+        lambdas=None,
+        betas=None,
+        kappa=None,
+    ):
+        """Select a high-purity set of germline heterozygotes for calibration.
+
+        Both selections are label-free.  ``"window"`` keeps sites whose pooled
+        minor-allele fraction falls in ``vaf_window``; because the window is
+        symmetric about 0.5 it is invariant to
+        :meth:`reorient_to_minor_allele`.  ``"twopass"`` runs one E-step under
+        the current parameters and keeps sites with responsibility above
+        ``eta_thresh``.
+
+        The two use nearly disjoint information — read counts alone versus the
+        fitted model — so agreement between the resulting estimates is a
+        label-free check that the selection is pure enough (see
+        :meth:`calibrate_het_conc`).
+
+        Parameters
+        ----------
+        method : str, optional
+            ``"window"`` or ``"twopass"``. Default is ``"window"``.
+        vaf_window : tuple of float, optional
+            Inclusive-exclusive bounds on the pooled minor-allele fraction for
+            ``method="window"``. Default is ``(0.42, 0.58)``.
+        eta_thresh : float, optional
+            Responsibility cutoff for ``method="twopass"``. Default is 0.99.
+        mask : numpy.ndarray or None, optional
+            Optional boolean array of shape (M,) intersected with the
+            selection — typically an external mappability filter such as
+            ``MQ >= 59.5 & VQSLOD > 0``. None applies no extra filter.
+        lambdas : numpy.ndarray or None, optional
+            Site-level weights for the ``"twopass"`` E-step, shape (L,).
+            None uses zeros (a neutral prior).
+        betas : numpy.ndarray or None, optional
+            Clone-level weights for the ``"twopass"`` E-step, shape (B,).
+            None uses zeros.
+        kappa : float or None, optional
+            Concentration for the ``"twopass"`` E-step. None uses
+            ``self.kappa``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Boolean array of shape (M,) selecting the calibration set.
+
+        Raises
+        ------
+        ValueError
+            If ``method`` is not ``"window"`` or ``"twopass"``.
+        """
+        if method == "window":
+            n = self.X[:, :, 0].sum(axis=1) + self.X[:, :, 1].sum(axis=1)
+            frac = self.X[:, :, 1].sum(axis=1) / np.maximum(n, 1)
+            sel = (frac > vaf_window[0]) & (frac < vaf_window[1]) & (n > 0)
+        elif method == "twopass":
+            lam = np.zeros(self.L) if lambdas is None else lambdas
+            bet = np.zeros(self.B) if betas is None else betas
+            eta, _ = self._e_step(lam, bet, self.kappa if kappa is None else kappa)
+            sel = eta > eta_thresh
+        else:
+            raise ValueError(f"method must be 'window' or 'twopass', got {method!r}")
+        if mask is not None:
+            sel = sel & np.asarray(mask, dtype=bool)
+        return sel
+
+    def calibrate_het_conc(
+        self,
+        method="both",
+        vaf_window=(0.42, 0.58),
+        eta_thresh=0.99,
+        mask=None,
+        lambdas=None,
+        betas=None,
+        kappa=None,
+        bracket=(0.5, 1e6),
+        rel_tol=0.5,
+        min_records=200,
+    ):
+        """Estimate the clone-level het VAF concentration without labels.
+
+        Solves ``het_conc_score = 0`` with unit weight on a high-purity
+        selection of heterozygotes and zero weight elsewhere.  Restricting to
+        a hard-thresholded set is what separates this from
+        :meth:`_m_step_het_conc`: the EM M-step spreads soft responsibility
+        over every site, and the overdispersed non-germline majority drags the
+        estimate down to a near-uniform VAF prior.
+
+        Only the clone-level parameterisation is calibrated.  Selecting on the
+        pooled allele fraction and then estimating the dispersion *of* that
+        pooled fraction is circular, so a site-level concentration should be
+        left at a fixed default rather than estimated this way.
+
+        Parameters
+        ----------
+        method : str, optional
+            ``"window"``, ``"twopass"``, or ``"both"``. ``"both"`` runs the two
+            selections and returns their geometric mean, warning when they
+            disagree by more than ``rel_tol``. Default is ``"both"``.
+        vaf_window : tuple of float, optional
+            Bounds on the pooled minor-allele fraction. Default (0.42, 0.58).
+        eta_thresh : float, optional
+            Responsibility cutoff for the ``"twopass"`` selection. Default 0.99.
+        mask : numpy.ndarray or None, optional
+            Optional boolean array of shape (M,) intersected with the
+            selection, e.g. an external mappability filter.
+        lambdas, betas, kappa
+            Passed to :meth:`_het_calibration_mask` for ``"twopass"``.
+        bracket : tuple of float, optional
+            Bracketing interval for Brent's method. Default (0.5, 1e6).
+        rel_tol : float, optional
+            Maximum tolerated relative gap between the two estimates before a
+            warning is raised. Default is 0.5 (50%).
+        min_records : int, optional
+            Minimum selected records required to attempt an estimate. Default
+            is 200.
+
+        Returns
+        -------
+        float
+            Estimated concentration, or ``np.nan`` if no selection yielded a
+            bracketed root.
+
+        Warns
+        -----
+        UserWarning
+            If a selection is too small, no root is bracketed, or the two
+            selections disagree by more than ``rel_tol``.
+
+        Notes
+        -----
+        The estimate is biased slightly high (tighter) by the VAF window, since
+        the window truncates the dispersed tail.  The bias is small for the
+        clone-level parameter because the selection acts on the pooled fraction
+        while the parameter describes per-clone scatter, and it errs toward the
+        conservative direction.
+        """
+        methods = ["window", "twopass"] if method == "both" else [method]
+        ests = {}
+        for m in methods:
+            sel = self._het_calibration_mask(
+                method=m,
+                vaf_window=vaf_window,
+                eta_thresh=eta_thresh,
+                mask=mask,
+                lambdas=lambdas,
+                betas=betas,
+                kappa=kappa,
+            )
+            if sel.sum() < min_records:
+                warnings.warn(
+                    f"calibrate_het_conc: selection '{m}' has only "
+                    f"{int(sel.sum())} records (< {min_records}); skipping."
+                )
+                continue
+            eta = sel.astype(np.float64)
+            score_fn = lambda c: het_conc_score(self.X, eta, c, 1)
+            lo, hi = bracket
+            try:
+                if score_fn(lo) * score_fn(hi) >= 0:
+                    warnings.warn(
+                        f"calibrate_het_conc: selection '{m}' did not bracket "
+                        f"a root in [{lo}, {hi}]; skipping."
+                    )
+                    continue
+                ests[m] = float(brentq(score_fn, lo, hi, xtol=1e-4, rtol=1e-8))
+            except ValueError:
+                warnings.warn(
+                    f"calibrate_het_conc: root finding failed for selection "
+                    f"'{m}'; skipping."
+                )
+        if not ests:
+            return float("nan")
+        vals = np.array(list(ests.values()))
+        if len(vals) == 2:
+            gap = abs(vals[0] - vals[1]) / min(vals)
+            logger.info(
+                "calibrate_het_conc: window=%.3f twopass=%.3f (relative gap %.3f)",
+                ests.get("window", np.nan),
+                ests.get("twopass", np.nan),
+                gap,
+            )
+            if gap > rel_tol:
+                warnings.warn(
+                    f"calibrate_het_conc: the two selections disagree by "
+                    f"{gap:.1%} (window={ests['window']:.2f}, "
+                    f"twopass={ests['twopass']:.2f}), which suggests the "
+                    f"calibration set is contaminated with non-heterozygotes."
+                )
+        return float(np.exp(np.mean(np.log(vals))))
+
+    def _m_step_het_conc(self, eta):
+        """Run the M-step to update the het VAF concentration c.
+
+        The germline component enters the complete-data log-likelihood only
+        through the site-level responsibilities, so ``c`` maximises
+        ``sum_k eta_k * log P(A_k, R_k | het; c)``. Brent's method is applied
+        to the analytic score over [1e-1, 1e6]; if no sign change is found the
+        current value is kept, mirroring :meth:`_m_step_kappa`.
+
+        Parameters
+        ----------
+        eta : numpy.ndarray
+            Site-level responsibilities from the E-step, shape (M,).
+
+        Returns
+        -------
+        float
+            Updated concentration c, or the current value when the het
+            component is a p = 0.5 point mass or no root is bracketed.
+        """
+        if not np.isfinite(self.het_conc):
+            return self.het_conc
+        score_fn = lambda c: het_conc_score(self.X, eta, c, self._het_mode_code)
+        lo, hi = 1e-1, 1e6
+        try:
+            if score_fn(lo) * score_fn(hi) >= 0:
+                return self.het_conc  # no sign change — keep current value
+            c_hat = brentq(score_fn, lo, hi, xtol=1e-6, rtol=1e-6)
+        except ValueError:
+            c_hat = self.het_conc
+        return float(c_hat)
+
+    def _m_step_kappa(
+        self, gammas, eta=None, kappa=None, *, pair_index=None, pair_weights=None
+    ):
+        """Run the M-step to update kappa via Brent's method on the score function.
+
+        The score dQ/dkappa is evaluated by the Cython
+        :func:`~poly_utils.kappa_score` function, weighted by (1 - eta_k) so
+        that it maximises the true expected complete-data log-likelihood.
+        Brent's method is applied over [1e-2, 1e6]. When the score does not
+        change sign the objective is monotone in kappa across the bracket, so
+        the constrained maximiser is whichever endpoint the score points
+        toward; returning that endpoint keeps Q non-decreasing. Falling back
+        to a stored default instead would break the EM ascent guarantee, since
+        the default need not be the current iterate.
+
+        Parameters
+        ----------
+        gammas : numpy.ndarray or None
+            Clone-level responsibilities from the E-step, shape (M, J). May be
+            None when ``pair_weights`` is given.
+        eta : numpy.ndarray or None, optional
+            Site-level responsibilities from the E-step, shape (M,). The
+            Beta-Binomial error term only appears on the non-germline branch,
+            so sites are weighted by (1 - eta_k). None reproduces the
+            pre-correction behaviour and is retained only for comparison.
+        kappa : float or None, optional
+            The current kappa iterate, returned unchanged if no update can be
+            made. None falls back to ``self.kappa``, which is only the current
+            iterate when the caller keeps that attribute in sync.
+        pair_index : tuple or None, optional
+            Output of :func:`poly_utils.build_pair_index` for ``self.X``.
+            Required with ``pair_weights``.
+        pair_weights : numpy.ndarray or None, optional
+            Per-read-pair weights from :meth:`_e_step_stats`, shape (P,). They
+            already include the (1 - eta_k) factor, so ``eta`` is ignored, and
+            the score is evaluated over the P distinct read pairs instead of
+            all (M, J) cells. Takes precedence over ``gammas``.
 
         Returns
         -------
         float
             Updated concentration parameter kappa.
         """
-        score_fn = lambda k: kappa_score(self.X, gammas, self.mu, k)
+        kappa_cur = float(self.kappa if kappa is None else kappa)
+        eta_w = None if eta is None else np.ascontiguousarray(eta, dtype=np.float64)
+        if pair_weights is not None:
+            if pair_index is None:
+                raise ValueError("pair_weights needs the matching pair_index")
+            _, _, pair_alt, pair_ref = pair_index
+            score_fn = lambda k: kappa_score_pairs(
+                pair_alt, pair_ref, pair_weights, self.mu, k
+            )
+        elif gammas is None:
+            raise ValueError("need gammas or pair_weights")
+        else:
+            score_fn = lambda k: kappa_score(self.X, gammas, self.mu, k, eta_w)
         lo, hi = 1e-2, 1e6
         try:
-            if score_fn(lo) * score_fn(hi) >= 0:
-                return self.kappa  # no sign change — keep current value
+            score_lo, score_hi = score_fn(lo), score_fn(hi)
+            if score_lo * score_hi >= 0:
+                # Q is monotone in kappa over the bracket: take the endpoint it
+                # increases toward, so this remains a valid (G)EM step.
+                if score_hi > 0.0:
+                    return hi
+                if score_lo < 0.0:
+                    return lo
+                return kappa_cur
             kappa_hat = brentq(score_fn, lo, hi, xtol=1e-6, rtol=1e-6)
         except ValueError:
-            kappa_hat = self.kappa
+            kappa_hat = kappa_cur
+        finally:
+            # brentq keeps score_fn in a reference cycle that only the cyclic
+            # GC frees, and score_fn's closure holds the (M, J) gammas. Without
+            # this, every EM iteration's gammas outlived its iteration (memory
+            # grew by one (M, J) array per iteration until a full collection).
+            # Rebinding the captured names empties the closure cells.
+            gammas = eta_w = pair_weights = None  # noqa: F841
         return float(kappa_hat)
 
     def em_algo(
@@ -888,6 +1350,7 @@ class ProbGermline(ReadCountUtils):
         algo="L-BFGS-B",
         delta_logll=1e-4,
         max_iter=50,
+        fit_het_conc=False,
         **kwargs,
     ):
         """Run the EM algorithm to jointly estimate (lambda, beta, kappa).
@@ -914,6 +1377,13 @@ class ProbGermline(ReadCountUtils):
         max_iter : int, optional
             Maximum number of EM iterations before stopping regardless of
             convergence. Default is 50.
+        fit_het_conc : bool, optional
+            Whether to re-estimate the het VAF concentration ``self.het_conc``
+            in each M-step. Default is False, which holds it at its initial
+            value. Fitting it jointly with ``kappa`` is only weakly identified
+            — both components can absorb the same read patterns — so the
+            estimate tends to collapse towards a near-uniform VAF prior.
+            No-op when the het component is a p = 0.5 point mass.
         **kwargs
             Currently unused; accepted for forward compatibility.
 
@@ -941,6 +1411,9 @@ class ProbGermline(ReadCountUtils):
         loglls = [self.complete_logll(lambdas=lambdas, betas=betas, kappa=kappa)]
         cur_delta = 1e9
         iteration = 0
+        use_stats = self.B == 0
+        pair_index = build_pair_index(self.X) if use_stats else None
+        work = {}
         logger.info("EM iter %d  loglik=%.6f", iteration, loglls[-1])
 
         while cur_delta >= delta_logll:
@@ -952,16 +1425,34 @@ class ProbGermline(ReadCountUtils):
                 break
             iteration += 1
 
-            # E-step
-            eta, gammas = self._e_step(lambdas, betas, kappa)
+            # E-step. Without clone-level annotations the M-steps only need
+            # sums of gammas, so the (M, J) matrix is never stored.
+            gammas = gamma_sums = pair_weights = None
+            if use_stats:
+                eta, gamma_sums, pair_weights = self._e_step_stats(
+                    lambdas, kappa, pair_index, work
+                )
+            else:
+                eta, gammas = self._e_step(lambdas, betas, kappa)
 
             # M-step: logistic weights
             lambdas, betas = self.m_step_lambda_beta(
-                eta, gammas, lambdas, betas, algo=algo
+                eta, gammas, lambdas, betas, algo=algo, gamma_sums=gamma_sums
             )
 
             # M-step: kappa (Brent on Cython score function)
-            kappa = self._m_step_kappa(gammas)
+            kappa = self._m_step_kappa(
+                gammas,
+                eta,
+                kappa,
+                pair_index=pair_index,
+                pair_weights=pair_weights,
+            )
+            self.kappa = kappa  # keep object state in sync with the iterate
+
+            # M-step: het VAF concentration (opt-in; see fit_het_conc)
+            if fit_het_conc:
+                self.het_conc = self._m_step_het_conc(eta)
 
             new_ll = self.complete_logll(lambdas=lambdas, betas=betas, kappa=kappa)
             prev_ll = loglls[-1]
@@ -983,11 +1474,12 @@ class ProbGermline(ReadCountUtils):
             loglls.append(new_ll)
             cur_delta = abs(loglls[-1] - loglls[-2])
             logger.info(
-                "EM iter %d  loglik=%.6f  delta=%.2e  kappa=%.4f",
+                "EM iter %d  loglik=%.6f  delta=%.2e  kappa=%.4f  het_conc=%.4g",
                 iteration,
                 new_ll,
                 cur_delta,
                 kappa,
+                self.het_conc,
             )
 
         if iteration < max_iter:
